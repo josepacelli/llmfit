@@ -12,14 +12,15 @@ keywords = ["llm", "hardware", "inference", "models", "gpu"]
 categories = ["hardware-support"]
 
 [dependencies]
-base64 = "0.22"
-dirs = "6.0"
+base64 = "0.23"
+dirs = "7.0"
 http = "1"
 regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_yml = "0.0"
+yaml_serde = "0.10.4"
 sysinfo = "0.39"
+toml = "1.1"
 ureq = { version = "3.2", features = ["json"] }
 which = "8.0.2"
 
@@ -33,4 +34,4 @@ objc2-metal = { version = "0.3", features = ["MTLDevice"] }
 serde_json = "1.0"
 
 [dev-dependencies]
-jsonschema = { version = "0.46", default-features = false }
+jsonschema = { version = "0.61", default-features = false }

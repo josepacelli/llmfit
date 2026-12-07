@@ -47,6 +47,10 @@ Launches the interactive terminal UI. Your system specs (CPU, RAM, GPU name, VRA
 | `g` / `G`                  | Jump to top / bottom                                                  |
 | `q`                        | Quit                                                                  |
 
+### Mouse navigation
+
+Click a model row to select it; double-click to open details. Use the mouse wheel or scrollbar to scroll without changing selection. Keyboard navigation brings the selected row back into view. Click a column header to sort; click again to reverse direction. Search/filter boxes, hotkey hints, checkbox options and editable fields also accept clicks.
+
 ### Vim-like modes
 
 The TUI uses Vim-inspired modes shown in the bottom-left status bar. The current mode determines which keys are active.
@@ -121,6 +125,8 @@ Press `S` to open the hardware simulation popup. Override RAM, VRAM, and CPU cor
 | `Esc`                 | Cancel and close                        |
 
 When simulation is active, a `SIM` badge appears in the system bar and status bar. The entire model table reflects the simulated hardware until you reset.
+
+**Cluster mode (`--cluster`):** Simulation operates on the cluster's aggregate specs. The VRAM field is per-GPU and applies uniformly to every GPU across all nodes; RAM and CPU cores are cluster-wide totals. Fit and tokens/second estimates do not model interconnect overhead between nodes, so simulated multi-node throughput is optimistic. Confirming the popup without edits applies the simulation availability model (90% of total RAM) rather than the cluster profile's default 85% reservation.
 
 ### Advanced Configuration (`A`)
 
@@ -240,13 +246,18 @@ Unlike the Community Leaderboard (which shows crowd-sourced data from other user
 | Key | Action |
 |-----|--------|
 | `I` | Open inference bench (auto-detects provider and runs benchmarks) |
-| `I` (again) | Rerun benchmarks from within the bench view |
+| `I` (again) | Rerun the included models from within the bench view (skipped models keep their results) |
+| `c` | Run only the included models that have no result yet |
+| `Space` | Skip the selected model in runs, or include it again |
+| `o` | When a search or filter narrows the main list, include only the installed models it shows and skip the others (the line above the key bar shows how many) |
 | `j` / `k` or arrows | Navigate model results |
-| `Enter` | Open detail view for selected model |
+| `Enter` | Open detail view for selected model (during a run, the model in progress fills in test by test) |
 | `r` | Switch to routing matrix view |
-| `q` / `Esc` | Close bench view |
+| `q` / `Esc` | Close bench view (during a run, `q` again stops it; finished models are kept) |
 
-Results are cached to `~/.config/llmfit/bench-cache.json` and loaded instantly on subsequent opens.
+Results are cached to `~/.config/llmfit/bench-cache.json` after each model and loaded instantly on subsequent opens. Installing or removing models keeps the results of the models still installed. When some models have no result yet (a run was stopped, llmfit quit before it finished, or models were installed since), reopening the view shows the results so far and `c` runs the rest. A model re-pulled under the same name keeps its old numbers until `I` re-runs it. The models you skip are saved in the same cache; a skipped model keeps the result it has, and one that is uninstalled leaves the list.
+
+The detail view shows what the model answered to each test. Tests run since llmfit started show the whole response; the cache only keeps the first 150 characters of each one, so results loaded from it after a restart show a `Preview:` that ends with `…` until `I` re-runs the model.
 
 #### CLI usage
 
@@ -266,6 +277,12 @@ llmfit bench --provider ollama --url http://my-server:11434 llama3.2
 # Override vLLM endpoint
 llmfit bench --provider vllm --url http://localhost:8000
 
+# Benchmark Ferrum (uses FERRUM_HOST or http://localhost:8000)
+llmfit bench --provider ferrum
+
+# Benchmark the model loaded in LM Studio (uses LMSTUDIO_HOST or http://127.0.0.1:1234)
+llmfit bench --provider lmstudio
+
 # Output as JSON (for scripting)
 llmfit bench --json
 
@@ -282,6 +299,9 @@ llmfit bench --quality --routing
 |---|---|---|
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API base URL |
 | `VLLM_PORT` | `8000` | vLLM server port (used as `http://localhost:$VLLM_PORT`) |
+| `FERRUM_HOST` | `http://localhost:8000` | Ferrum API base URL |
+| `LMSTUDIO_HOST` | `http://127.0.0.1:1234` | LM Studio API base URL |
+| `LMSTUDIO_API_KEY` | unset | Bearer token for LM Studio when "Require API Key" is on |
 
 ### Themes
 

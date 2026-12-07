@@ -1,11 +1,11 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Flex, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
         Block, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation,
-        ScrollbarState, Table, Wrap,
+        ScrollbarState, Table, TableState, Wrap,
     },
 };
 
@@ -17,12 +17,130 @@ use crate::tui_app::{
     DownloadProvider, FitFilter, InputMode, PlanField, SimulationField, matched_gguf_provider,
     provider_selected,
 };
-use llmfit_core::fit::{FitLevel, ModelFit, SortColumn};
+use llmfit_core::fit::{FitLevel, ModelFit};
 use llmfit_core::hardware::is_running_in_wsl;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const DM_MODELS_DIR_LABEL: &str = "  Models dir:  ";
+
+pub(crate) fn centered_popup(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width.saturating_sub(4));
+    let height = height.min(area.height.saturating_sub(4));
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Mouse bounds, list length and cursor, matching the existing popup layouts
+pub(crate) fn selection_popup(
+    app: &App,
+    mode: InputMode,
+    area: Rect,
+) -> Option<(Rect, usize, usize)> {
+    let (width, count, cursor) = match mode {
+        InputMode::ProviderPopup => {
+            let count = app.provider_filtered_indices().len();
+            let width = app.providers.iter().map(|s| s.len()).max().unwrap_or(10) + 10;
+            let height = (count.max(1) as u16).min(area.height.saturating_sub(6)) + 3;
+            return Some((
+                centered_popup(area, (width as u16).max(28), height),
+                count,
+                app.provider_cursor,
+            ));
+        }
+        InputMode::UseCasePopup => (
+            app.use_cases
+                .iter()
+                .map(|v| v.label().len())
+                .max()
+                .unwrap_or(10),
+            app.use_cases.len(),
+            app.use_case_cursor,
+        ),
+        InputMode::CapabilityPopup => (
+            app.capabilities
+                .iter()
+                .map(|v| v.label().len())
+                .max()
+                .unwrap_or(10),
+            app.capabilities.len(),
+            app.capability_cursor,
+        ),
+        InputMode::QuantPopup => (
+            app.quants.iter().map(|v| v.len()).max().unwrap_or(10),
+            app.quants.len(),
+            app.quant_cursor,
+        ),
+        InputMode::RunModePopup => (
+            app.run_modes.iter().map(|v| v.len()).max().unwrap_or(10),
+            app.run_modes.len(),
+            app.run_mode_cursor,
+        ),
+        InputMode::ParamsBucketPopup => (
+            app.params_buckets
+                .iter()
+                .map(|v| v.len())
+                .max()
+                .unwrap_or(10),
+            app.params_buckets.len(),
+            app.params_bucket_cursor,
+        ),
+        InputMode::LicensePopup => (
+            app.licenses.iter().map(|v| v.len()).max().unwrap_or(10),
+            app.licenses.len(),
+            app.license_cursor,
+        ),
+        InputMode::RuntimePopup => (
+            app.runtimes.iter().map(|v| v.len()).max().unwrap_or(10),
+            app.runtimes.len(),
+            app.runtime_cursor,
+        ),
+        _ => return None,
+    };
+    Some((
+        centered_popup(area, width as u16 + 10, count as u16 + 2),
+        count,
+        cursor,
+    ))
+}
+
+/// Shared geometry for drawing and event-driven viewport updates.
+pub(crate) fn main_layout(area: Rect) -> [Rect; 4] {
+    Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4), // system info bar (2 rows)
+            Constraint::Length(3), // search + filters
+            Constraint::Min(10),   // main table
+            Constraint::Length(2), // status bar (model name + keybindings)
+        ])
+        .areas(area)
+}
+
+/// Shared geometry for the inference-bench results table and detail pane.
+pub(crate) fn bench_results_layout(area: Rect, show_detail: bool) -> (Rect, Option<Rect>) {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let progress_height = 1.min(inner.height);
+    let remaining = Rect {
+        x: inner.x,
+        y: inner.y.saturating_add(progress_height),
+        width: inner.width,
+        height: inner.height.saturating_sub(progress_height),
+    };
+    if show_detail {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .split(remaining);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (remaining, None)
+    }
+}
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let tc = app.theme.colors();
@@ -33,15 +151,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame.render_widget(bg_block, frame.area());
     }
 
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4), // system info bar (2 rows)
-            Constraint::Length(3), // search + filters
-            Constraint::Min(10),   // main table
-            Constraint::Length(2), // status bar (model name + keybindings)
-        ])
-        .split(frame.area());
+    let outer = main_layout(frame.area());
 
     draw_system_bar(frame, app, outer[0], &tc);
     draw_search_and_filters(frame, app, outer[1], &tc);
@@ -399,6 +509,22 @@ fn visible_dm_dir_input(input: &str, cursor: usize, inner_width: u16) -> (String
     visible_search_query(input, cursor, input_width)
 }
 
+pub(crate) fn search_cursor_at(query: &str, cursor: usize, width: usize, column: usize) -> usize {
+    let (visible, offset) = visible_search_query(query, cursor, width);
+    let byte_at = |cell: usize| {
+        let mut cells = 0;
+        for (byte, grapheme) in visible.grapheme_indices(true) {
+            cells += UnicodeWidthStr::width(grapheme);
+            if cells > cell {
+                return byte;
+            }
+        }
+        visible.len()
+    };
+    let start = floor_grapheme_boundary(query, cursor).saturating_sub(byte_at(usize::from(offset)));
+    start + byte_at(column)
+}
+
 fn floor_grapheme_boundary(value: &str, index: usize) -> usize {
     let mut index = index.min(value.len());
     while index > 0 && !value.is_char_boundary(index) {
@@ -417,8 +543,8 @@ fn floor_grapheme_boundary(value: &str, index: usize) -> usize {
     index
 }
 
-fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
-    let chunks = Layout::default()
+pub(crate) fn search_and_filter_layout(area: Rect) -> [Rect; 9] {
+    Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(30),    // search
@@ -431,7 +557,11 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
             Constraint::Length(14), // TP filter
             Constraint::Length(16), // theme
         ])
-        .split(area);
+        .areas(area)
+}
+
+fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+    let chunks = search_and_filter_layout(area);
 
     // Search box — in the leaderboard view it shows the `/` benchmark search
     let bench_search = app.input_mode == InputMode::Benchmarks
@@ -592,8 +722,12 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let sort_text = Paragraph::new(Line::from(Span::styled(
         format!(
             " {} {}",
-            app.sort_column.label(),
-            if app.sort_ascending { "↑" } else { "↓" }
+            app.table_sort_label(),
+            if app.table_sort_is_ascending() {
+                "↑"
+            } else {
+                "↓"
+            }
         ),
         Style::default().fg(tc.accent),
     )))
@@ -619,7 +753,7 @@ fn draw_search_and_filters(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeC
     let fit_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
-        .title(" Fit [f] Filter [F] ")
+        .title(" Fit[f] Filter[F] ")
         .title_style(Style::default().fg(tc.muted));
 
     // Fit level label, then any active range filters spelled out (e.g.
@@ -771,9 +905,42 @@ fn provider_cell(provider: &str, matched_gguf: Option<&str>, width: usize) -> St
     match matched_gguf {
         None => provider.to_string(),
         Some(_) => format!(
-            "{}*",
+            "{}{GGUF_MARKER}",
             truncate_with_ellipsis(provider, width.saturating_sub(1))
         ),
+    }
+}
+
+/// Marks a row, and its source in the detail pane, that is in the list only
+/// because one of its GGUF publishers is selected (issue #569). One symbol in
+/// both places, so the list and the pane read as the same thing.
+const GGUF_MARKER: char = '*';
+
+/// Bottom title of the model table while a marked row is on screen: the list
+/// view gives no other hint of what the marker means.
+fn gguf_marker_legend() -> String {
+    format!(" {GGUF_MARKER} in list via a GGUF publisher \u{b7} Enter: details ")
+}
+
+/// A GGUF source line in the detail pane, marked like the list row.
+fn gguf_source_label(provider: &str, is_match: bool) -> String {
+    let marker = if is_match { GGUF_MARKER } else { ' ' };
+    format!("{marker} \u{1f4e6} {provider:<12}")
+}
+
+/// Detail pane "Best Quant" text. When the row is in the list through a GGUF
+/// publisher but the fit is estimated for MLX, the quant is an MLX precision,
+/// not a file that publisher ships. Say so instead of letting it read as one.
+fn best_quant_text(
+    best_quant: &str,
+    runtime: llmfit_core::fit::InferenceRuntime,
+    matched_gguf: Option<&str>,
+) -> String {
+    match matched_gguf {
+        Some(publisher) if runtime == llmfit_core::fit::InferenceRuntime::Mlx => {
+            format!(" {best_quant} (MLX estimate; {publisher} publishes GGUF for llama.cpp)")
+        }
+        _ => format!(" {best_quant} (for this hardware)"),
     }
 }
 
@@ -815,22 +982,71 @@ fn model_col_text_width(area: Rect, widths: [Constraint; 14]) -> usize {
         .unwrap_or(0)
 }
 
-fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
-    let sort_col = app.sort_column;
+const MODEL_TABLE_WIDTHS: [Constraint; 15] = [
+    Constraint::Length(2),                         // indicator
+    Constraint::Length(5),                         // installed / pull %
+    Constraint::Min(20),                           // model name
+    Constraint::Length(PROVIDER_COL_WIDTH as u16), // provider
+    Constraint::Length(8),                         // params
+    Constraint::Length(8),                         // score
+    Constraint::Length(8),                         // tok/s
+    Constraint::Length(10),                        // quant
+    Constraint::Length(6),                         // disk
+    Constraint::Length(7),                         // mode
+    Constraint::Length(7),                         // mem %
+    Constraint::Length(10),                        // ctx
+    Constraint::Length(8),                         // date
+    Constraint::Length(10),                        // fit
+    Constraint::Min(10),                           // use case
+];
+
+/// Match Table's border, highlight symbol, and default column spacing
+pub(crate) fn model_table_columns(area: Rect) -> [Rect; 15] {
+    let inner = area.inner(Margin::new(1, 1));
+    let [_, columns] = Layout::horizontal([Constraint::Length(2), Constraint::Fill(0)])
+        .areas(Rect::new(0, 0, inner.width, 1));
+    // Table solves column constraints at the origin before translating them
+    // Match that exactly, including rounding in narrow terminals
+    let columns: [Rect; 15] = Layout::horizontal(MODEL_TABLE_WIDTHS)
+        .flex(Flex::Start)
+        .spacing(1)
+        .areas(columns);
+    columns.map(|column| Rect::new(inner.x + column.x, inner.y, column.width, 1))
+}
+
+/// Visible range for the model table's single-line rows. Keep the widget offset
+/// in full-list coordinates while constructing only rows that fit on screen.
+pub(crate) fn model_table_viewport(
+    len: usize,
+    selected: usize,
+    offset: usize,
+    capacity: usize,
+    follow_selection: bool,
+) -> std::ops::Range<usize> {
+    if len == 0 {
+        return 0..0;
+    }
+    if !follow_selection {
+        let start = offset.min(len.saturating_sub(capacity.max(1)));
+        return start..start.saturating_add(capacity).min(len);
+    }
+    let selected = selected.min(len - 1);
+    let mut start = offset.min(len - 1).min(selected);
+    if capacity == 0 {
+        return start..start;
+    }
+    if selected - start >= capacity {
+        start = selected + 1 - capacity;
+    }
+    start..start.saturating_add(capacity).min(len)
+}
+
+fn draw_table(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let header_names = [
         "", "Inst", "Model", "Provider", "Params", "Score", "tok/s*", "Quant", "Disk", "Mode",
         "Mem %", "Ctx", "Date", "Fit", "Use Case",
     ];
-    let sort_col_idx: Option<usize> = match sort_col {
-        SortColumn::Score => Some(5),
-        SortColumn::Tps => Some(6),
-        SortColumn::Params => Some(4),
-        SortColumn::MemPct => Some(10),
-        SortColumn::Ctx => Some(11),
-        SortColumn::ReleaseDate => Some(12),
-        SortColumn::UseCase => Some(14),
-        SortColumn::Provider => Some(3),
-    };
+    let sort_col_idx = app.sorted_table_column();
     let in_select_mode = app.input_mode == InputMode::Select;
     let header_cells = header_names.iter().enumerate().map(|(i, h)| {
         if in_select_mode && app.select_column == i {
@@ -840,9 +1056,13 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
                     .bg(tc.accent_secondary)
                     .add_modifier(Modifier::BOLD),
             )
-        } else if sort_col_idx == Some(i) {
-            let arrow = if app.sort_ascending { "▲" } else { "▼" };
-            Cell::from(format!("{} {}", h, arrow)).style(
+        } else if sort_col_idx == i {
+            let arrow = if app.table_sort_is_ascending() {
+                "▲"
+            } else {
+                "▼"
+            };
+            Cell::from(format!("{}{}", h, arrow)).style(
                 Style::default()
                     .fg(tc.accent_secondary)
                     .add_modifier(Modifier::BOLD),
@@ -873,11 +1093,20 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
 
     let model_col_chars = model_col_text_width(area, widths);
 
-    let rows: Vec<Row> = app
-        .filtered_fits
+    // Two border lines and one header line leave the rest for model rows.
+    let viewport = model_table_viewport(
+        app.filtered_fits.len(),
+        app.selected_row,
+        app.table_state.offset(),
+        usize::from(area.height.saturating_sub(3)),
+        app.table_follow_selection,
+    );
+    let mut gguf_marked_on_screen = false;
+    let rows: Vec<Row> = app.filtered_fits[viewport.clone()]
         .iter()
         .enumerate()
-        .map(|(row_idx, &idx)| {
+        .map(|(local_row, &idx)| {
+            let row_idx = viewport.start + local_row;
             let fit = &app.all_fits[idx];
             let color = fit_color(fit.fit_level, tc);
 
@@ -903,7 +1132,10 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
                 Some(m) => (m.tok_s, true),
                 None => (fit.estimated_tps, false),
             };
-            let mut tps_text = if tps_value >= 100.0 {
+            let mut tps_text = if !tps_measured && !fit.reports_speed() {
+                // A cluster layout vLLM refuses has no speed.
+                "-".to_string()
+            } else if tps_value >= 100.0 {
                 format!("{:.0}", tps_value)
             } else {
                 format!("{:.1}", tps_value)
@@ -988,6 +1220,7 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
             // selected rather than its own provider — say so (issue #569).
             let matched_gguf =
                 matched_gguf_provider(&fit.model, &app.providers, &app.selected_providers);
+            gguf_marked_on_screen |= matched_gguf.is_some();
 
             Row::new(vec![
                 Cell::from(marker).style(Style::default().fg(color)),
@@ -1034,53 +1267,44 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
         })
         .collect();
 
-    let widths = [
-        Constraint::Length(2),                         // indicator
-        Constraint::Length(5),                         // installed / pull %
-        Constraint::Min(20),                           // model name
-        Constraint::Length(PROVIDER_COL_WIDTH as u16), // provider
-        Constraint::Length(8),                         // params
-        Constraint::Length(8),                         // score
-        Constraint::Length(8),                         // tok/s
-        Constraint::Length(10),                        // quant (AWQ-4bit, GPTQ-Int4, GPTQ-Int8)
-        Constraint::Length(6),                         // disk
-        Constraint::Length(7),                         // mode
-        Constraint::Length(7),                         // mem %
-        Constraint::Length(10),                        // ctx ("262k→14k" when memory-constrained)
-        Constraint::Length(8),                         // date (YYYY-MM)
-        Constraint::Length(10),                        // fit
-        Constraint::Min(10),                           // use case
-    ];
-
     let count_text = format!(
         " Models ({}/{}) ",
         app.filtered_fits.len(),
         app.all_fits.len()
     );
 
-    let table = Table::new(rows, widths)
+    let mut table_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(tc.border))
+        .title(count_text)
+        .title_style(Style::default().fg(tc.fg));
+    if gguf_marked_on_screen {
+        table_block = table_block.title_bottom(Line::styled(
+            gguf_marker_legend(),
+            Style::default().fg(tc.muted),
+        ));
+    }
+
+    let table = Table::new(rows, MODEL_TABLE_WIDTHS)
         .header(header)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(tc.border))
-                .title(count_text)
-                .title_style(Style::default().fg(tc.fg)),
-        )
+        .block(table_block)
         .row_highlight_style(
             Style::default()
                 .bg(tc.highlight_bg)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("▶ ");
+        .highlight_symbol("▶ ")
+        .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
 
-    if app.filtered_fits.is_empty() {
-        app.table_state.select(None);
-    } else {
-        app.table_state.select(Some(app.selected_row));
-    }
-
-    frame.render_stateful_widget(table, area, &mut app.table_state);
+    // Widget selection is local to this frame. Persistent navigation state is
+    // updated by tui_events, never by drawing the table.
+    let mut visible_state = TableState::default();
+    visible_state.select(
+        viewport
+            .contains(&app.selected_row)
+            .then(|| app.selected_row - viewport.start),
+    );
+    frame.render_stateful_widget(table, area, &mut visible_state);
 
     // Empty-state hint when filters hide all models
     if app.filtered_fits.is_empty() && !app.all_fits.is_empty() {
@@ -1114,7 +1338,9 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
     // Scrollbar
     if app.filtered_fits.len() > (area.height as usize).saturating_sub(3) {
         let mut scrollbar_state =
-            ScrollbarState::new(app.filtered_fits.len()).position(app.selected_row);
+            ScrollbarState::new(app.filtered_fits.len().saturating_sub(viewport.len()) + 1)
+                .position(viewport.start)
+                .viewport_content_length(viewport.len());
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(Some("↑"))
@@ -1181,7 +1407,12 @@ fn draw_compare(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     frame.render_widget(title, sections[0]);
 
     let score_delta = right.score - left.score;
-    let tps_delta = right.estimated_tps - left.estimated_tps;
+    // No speed delta against a refused cluster layout (it has no speed).
+    let tps_delta = if left.reports_speed() && right.reports_speed() {
+        right.estimated_tps - left.estimated_tps
+    } else {
+        0.0
+    };
     let mem_delta = right.utilization_pct - left.utilization_pct;
     let params_delta = right.model.params_b() - left.model.params_b();
     let ctx_delta = right.model.context_length as i64 - left.model.context_length as i64;
@@ -1253,7 +1484,11 @@ fn draw_compare(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let left_metrics = CompareMetrics {
         score: format!("{:.1}", left.score),
         score_style: Style::default().fg(tc.score_high),
-        tps: format!("{:.1}", left.estimated_tps),
+        tps: if left.reports_speed() {
+            format!("{:.1}", left.estimated_tps)
+        } else {
+            "-".to_string()
+        },
         tps_style: Style::default().fg(tc.fg),
         mem: format!("{:.1}%", left.utilization_pct),
         mem_style: Style::default().fg(fit_color(left.fit_level, tc)),
@@ -1266,7 +1501,14 @@ fn draw_compare(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     let right_metrics = CompareMetrics {
         score: format!("{:.1} ({:+.1}){}", right.score, score_delta, score_hint),
         score_style,
-        tps: format!("{:.1} ({:+.1}){}", right.estimated_tps, tps_delta, tps_hint),
+        // A refused cluster layout has no speed, so no value or delta.
+        tps: if !right.reports_speed() {
+            "-".to_string()
+        } else if !left.reports_speed() {
+            format!("{:.1}", right.estimated_tps)
+        } else {
+            format!("{:.1} ({:+.1}){}", right.estimated_tps, tps_delta, tps_hint)
+        },
         tps_style,
         mem: format!(
             "{:.1}% ({:+.1}%){}",
@@ -1449,6 +1691,16 @@ fn render_compare_panel(
     );
 }
 
+/// The highest score among compared models that can run, or `None` when
+/// every one is Too Tight (including cluster layouts vLLM refuses).
+fn best_runnable_score(models: &[&ModelFit]) -> Option<f64> {
+    models
+        .iter()
+        .filter(|m| m.fit_level != FitLevel::TooTight)
+        .map(|m| m.score)
+        .reduce(f64::max)
+}
+
 fn draw_multi_compare(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
     if app.compare_models.is_empty() {
         let block = Block::default()
@@ -1502,9 +1754,12 @@ fn draw_multi_compare(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors
     let n = visible_models.len();
 
     // Find best/worst for highlighting
-    let best_score = models.iter().map(|m| m.score).fold(f64::MIN, f64::max);
+    // Only a model that runs can be the best: a Too Tight or refused
+    // layout keeps its score but is never highlighted as the winner.
+    let best_score = best_runnable_score(&models);
     let best_tps = models
         .iter()
+        .filter(|m| m.reports_speed())
         .map(|m| m.estimated_tps)
         .fold(f64::MIN, f64::max);
     let best_mem = models
@@ -1549,7 +1804,9 @@ fn draw_multi_compare(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors
         styles: visible_models
             .iter()
             .map(|m| {
-                if (m.score - best_score).abs() < 0.1 {
+                if best_score.is_some_and(|best| {
+                    m.fit_level != FitLevel::TooTight && (m.score - best).abs() < 0.1
+                }) {
                     Style::default().fg(tc.good).add_modifier(Modifier::BOLD)
                 } else if m.score >= 70.0 {
                     Style::default().fg(tc.score_high)
@@ -1567,12 +1824,18 @@ fn draw_multi_compare(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors
         label: "tok/s",
         values: visible_models
             .iter()
-            .map(|m| format!("{:.1}", m.estimated_tps))
+            .map(|m| {
+                if m.reports_speed() {
+                    format!("{:.1}", m.estimated_tps)
+                } else {
+                    "-".to_string()
+                }
+            })
             .collect(),
         styles: visible_models
             .iter()
             .map(|m| {
-                if (m.estimated_tps - best_tps).abs() < 0.1 {
+                if m.reports_speed() && (m.estimated_tps - best_tps).abs() < 0.1 {
                     Style::default().fg(tc.good).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(tc.fg)
@@ -1786,21 +2049,32 @@ fn truncate_str(s: &str, max_len: usize) -> String {
     }
 }
 
-fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
-    let fit = match app.selected_fit() {
-        Some(f) => f,
-        None => {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title(" No model selected ");
-            frame.render_widget(block, area);
-            return;
-        }
-    };
+/// Prompt-processing rows for the detail pane, as `(label, value)` pairs with
+/// the label already padded to the pane's 15-column gutter.
+///
+/// The CLI prints this as one 78-column sentence (`display.rs`), but the detail
+/// pane is only 55% of the terminal — 42 columns at 80, of which the gutter
+/// takes 15. One fact per row keeps every value inside that budget and matches
+/// the rest of the pane (issue #974).
+///
+/// Both figures come from `gpu_compute_tflops_fp16` together, so a missing half
+/// means the pair is unknown. That collapses to a single "not estimated" row
+/// rather than a zero, which would read as "immeasurably slow" (issue #969).
+fn prefill_detail_rows(
+    prefill_tps: Option<f64>,
+    ttft_ms: Option<f64>,
+) -> Vec<(&'static str, String)> {
+    match (prefill_tps, ttft_ms) {
+        (Some(prefill), Some(ttft)) => vec![
+            ("  Prefill:     ", format!("~{prefill:.0} tok/s")),
+            ("  TTFT:        ", format!("~{ttft:.0} ms")),
+        ],
+        _ => vec![("  Prefill:     ", "not estimated".to_string())],
+    }
+}
 
-    let color = fit_color(fit.fit_level, tc);
-
-    let mut lines = vec![
+fn detail_metadata_lines<'a>(app: &'a App, fit: &'a ModelFit, tc: &ThemeColors) -> Vec<Line<'a>> {
+    vec![
         Line::from(""),
         Line::from(vec![
             Span::styled("  Model:       ", Style::default().fg(tc.muted)),
@@ -1824,7 +2098,11 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         Line::from(vec![
             Span::styled("  Best Quant:  ", Style::default().fg(tc.muted)),
             Span::styled(
-                format!(" {} (for this hardware)", fit.best_quant),
+                best_quant_text(
+                    &fit.best_quant,
+                    fit.runtime,
+                    matched_gguf_provider(&fit.model, &app.providers, &app.selected_providers),
+                ),
                 Style::default().fg(tc.good),
             ),
         ]),
@@ -1887,36 +2165,111 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 }),
             ),
             Span::styled(
-                format!(" (baseline est. ~{:.1} tok/s)", fit.estimated_tps),
+                if fit.reports_speed() {
+                    format!(" (baseline est. ~{:.1} tok/s)", fit.estimated_tps)
+                } else {
+                    String::new()
+                },
                 Style::default().fg(tc.muted),
             ),
         ]),
-        Line::from(vec![
-            Span::styled("  Installed:   ", Style::default().fg(tc.muted)),
-            {
-                let installed_providers = app.installed.installed_providers(&fit.model.name);
-                let any_available = app.ollama_available
-                    || app.mlx_available
-                    || app.llamacpp_available
-                    || app.docker_mr_available
-                    || app.lmstudio_available
-                    || app.vllm_available;
+        Line::from({
+            let mut spans = vec![Span::styled(
+                "  Installed:   ",
+                Style::default().fg(tc.muted),
+            )];
+            let installed_providers = app.installed.installed_providers(&fit.model);
+            let any_available = app.ollama_available
+                || app.mlx_available
+                || app.llamacpp_available
+                || app.docker_mr_available
+                || app.lmstudio_available
+                || app.vllm_available;
 
-                if !installed_providers.is_empty() {
-                    let label = installed_providers
-                        .iter()
-                        .map(|p| format!("✓ {p}"))
-                        .collect::<Vec<_>>()
-                        .join("  ");
-                    Span::styled(label, Style::default().fg(tc.good).bold())
-                } else if any_available {
-                    Span::styled("✗ No  (press d to pull)", Style::default().fg(tc.muted))
-                } else {
-                    Span::styled("- No runtime detected", Style::default().fg(tc.muted))
-                }
-            },
-        ]),
-    ];
+            if !installed_providers.is_empty() {
+                let label = installed_providers
+                    .iter()
+                    .map(|p| format!("✓ {p}"))
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                spans.push(Span::styled(label, Style::default().fg(tc.good).bold()));
+            } else if any_available {
+                spans.push(Span::styled("✗ No  ", Style::default().fg(tc.muted)));
+                spans.push(Span::styled(
+                    "(press d to pull)",
+                    Style::default().fg(tc.accent).underlined(),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    "- No runtime detected",
+                    Style::default().fg(tc.muted),
+                ));
+            }
+            spans
+        }),
+    ]
+}
+
+/// Use the same paragraph wrapping as drawing; only underlined action spans hit
+pub(crate) fn paragraph_action_at(
+    lines: Vec<Line<'_>>,
+    area: Rect,
+    position: ratatui::layout::Position,
+    wrap: bool,
+) -> bool {
+    use ratatui::{buffer::Buffer, widgets::Widget};
+    if !area.contains(position) {
+        return false;
+    }
+    let mut buffer = Buffer::empty(area);
+    let paragraph = Paragraph::new(lines);
+    if wrap {
+        paragraph
+            .wrap(Wrap { trim: false })
+            .render(area, &mut buffer);
+    } else {
+        paragraph.render(area, &mut buffer);
+    }
+    let cell = &buffer[(position.x, position.y)];
+    cell.modifier.contains(Modifier::UNDERLINED) && !cell.symbol().trim().is_empty()
+}
+
+pub(crate) fn detail_pull_at(app: &App, area: Rect, position: ratatui::layout::Position) -> bool {
+    let Some(fit) = app.selected_fit() else {
+        return false;
+    };
+    let left = detail_layout(fit, area)[0].inner(Margin::new(1, 1));
+    paragraph_action_at(
+        detail_metadata_lines(app, fit, &app.theme.colors()),
+        left,
+        position,
+        true,
+    )
+}
+
+fn detail_layout(fit: &ModelFit, area: Rect) -> [Rect; 2] {
+    if !fit.model.gguf_sources.is_empty() || !fit.notes.is_empty() || fit.fits_with_turboquant {
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(area)
+    } else {
+        [area, Rect::default()]
+    }
+}
+
+fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+    let fit = match app.selected_fit() {
+        Some(f) => f,
+        None => {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(" No model selected ");
+            frame.render_widget(block, area);
+            return;
+        }
+    };
+
+    let color = fit_color(fit.fit_level, tc);
+
+    let mut lines = detail_metadata_lines(app, fit, tc);
 
     // Scoring section
     let score_color = if fit.score >= 70.0 {
@@ -1965,11 +2318,45 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         Line::from(vec![
             Span::styled("  Baseline Est:", Style::default().fg(tc.muted)),
             Span::styled(
-                format!("{:.1} tok/s", fit.estimated_tps),
+                if fit.reports_speed() {
+                    format!("{:.1} tok/s", fit.estimated_tps)
+                } else {
+                    "- (layout refused)".to_string()
+                },
+                Style::default().fg(tc.fg),
+            ),
+        ]),
+        // The full label, matching the CLI's `Estimate Basis:` block. The fit
+        // table carries the short code instead (issue #974). Derived, not read
+        // from the stale `estimate_confidence` field (issue #969).
+        Line::from(vec![
+            Span::styled("  Confidence:  ", Style::default().fg(tc.muted)),
+            Span::styled(
+                fit.effective_estimate_confidence().label(),
                 Style::default().fg(tc.fg),
             ),
         ]),
     ]);
+
+    if let Some(grade) = fit.measured_tps.as_ref().and_then(|m| m.match_grade) {
+        lines.push(Line::from(vec![
+            Span::styled("  PCIe match:  ", Style::default().fg(tc.muted)),
+            Span::styled(grade.label(), Style::default().fg(tc.fg)),
+        ]));
+    }
+
+    // The CLI stops its Estimate Basis block right after Confidence when there
+    // is no estimate left to qualify (display.rs); mirror that here rather than
+    // printing a prefill line under a model that has no throughput estimate.
+    if fit.estimate_basis.method != llmfit_core::fit::UNSUPPORTED_METHOD && fit.estimated_tps > 0.0
+    {
+        for (label, value) in prefill_detail_rows(fit.prefill_tps, fit.ttft_ms) {
+            lines.push(Line::from(vec![
+                Span::styled(label, Style::default().fg(tc.muted)),
+                Span::styled(value, Style::default().fg(tc.fg)),
+            ]));
+        }
+    }
 
     // MoE Architecture section
     if fit.model.is_moe {
@@ -2229,12 +2616,7 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 &app.providers,
                 &app.selected_providers,
             );
-            // "▸" replaces a leading space, so the column stays aligned.
-            let provider_str = if is_match {
-                format!("▸ 📦 {:<12}", src.provider)
-            } else {
-                format!("  📦 {:<12}", src.provider)
-            };
+            let provider_str = gguf_source_label(&src.provider, is_match);
             let provider_style = if is_match {
                 Style::default().fg(tc.accent).bold()
             } else {
@@ -2305,10 +2687,7 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
 
     if has_right_pane {
         // Split into left (model info) and right (downloads + notes) panes
-        let h_layout = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(area);
+        let h_layout = detail_layout(fit, area);
 
         left_area = h_layout[0];
 
@@ -3023,15 +3402,70 @@ fn draw_download_provider_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) 
     frame.render_widget(paragraph, popup_area);
 }
 
-fn status_keys_and_mode(app: &App) -> (String, String) {
+/// Keys that choose what the bench runs, shown on the footer row above the
+/// key bar (free in the bench view) so that `o` and its count stay visible on
+/// an 80-column terminal. Space names what it does to the selected model, and
+/// `o` how many models it would include (left out when it would change
+/// nothing). `None` outside the results table, during a run, or when no key
+/// applies.
+pub(crate) fn bench_selection_keys(app: &App) -> Option<String> {
+    if app.input_mode != InputMode::Normal
+        || app.bench_confirm_quit
+        || !app.show_bench
+        || app.bench_view_mode != BenchViewMode::Results
+        || app.bench_show_detail
+        || app.bench_running
+    {
+        return None;
+    }
+    let mut keys = Vec::new();
+    match app.bench_model_status.get(app.bench_selected_row) {
+        Some(m) if app.bench_skipped.contains(&m.name) => keys.push("Space:include".to_string()),
+        Some(_) => keys.push("Space:skip".to_string()),
+        None => {}
+    }
+    if app.bench_has_pending() {
+        keys.push("c:run pending".to_string());
+    }
+    if let Some(models) = app.bench_listed_models()
+        && !models.is_empty()
+        && models != app.bench_included_models()
+    {
+        keys.push(format!("o:only the {} listed", models.len()));
+    }
+    (!keys.is_empty()).then(|| format!(" {}", keys.join("  ")))
+}
+
+/// Where the selection keys are drawn: the footer's first row, after a margin
+/// as wide as the mode badge so they line up with the key bar below.
+pub(crate) fn status_selection_area(app: &App, area: Rect) -> Option<Rect> {
+    bench_selection_keys(app)?;
+    let row = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas::<2>(area)[0];
+    let skip = status_badge_width(app).min(row.width);
+    Some(Rect::new(row.x + skip, row.y, row.width - skip, row.height))
+}
+
+fn status_badge_width(app: &App) -> u16 {
+    UnicodeWidthStr::width(status_keys_and_mode(app).1.as_str()) as u16 + 2
+}
+
+pub(crate) fn status_keys_and_mode(app: &App) -> (String, String) {
     match app.input_mode {
         InputMode::Normal => {
+            if app.bench_confirm_quit {
+                return (
+                    " q:stop benchmark  Esc:keep running".to_string(),
+                    "CONFIRM EXIT".to_string(),
+                );
+            }
             if app.show_bench {
                 let keys = match app.bench_view_mode {
                     BenchViewMode::Results => {
                         if app.bench_show_detail {
                             " j/k:scroll  Enter/q:close detail  r:routing".to_string()
                         } else {
+                            // Space, `c` and `o` are on the row above
+                            // (`bench_selection_keys`).
                             " j/k:select  Enter:detail  r:routing  I:rerun  q:back".to_string()
                         }
                     }
@@ -3090,8 +3524,8 @@ fn status_keys_and_mode(app: &App) -> (String, String) {
         }
         InputMode::Select => {
             let header_names = [
-                "", "Inst", "Model", "Provider", "Params", "Score", "tok/s*", "Quant", "Mode",
-                "Mem %", "Ctx", "Date", "Fit", "Use Case",
+                "", "Inst", "Model", "Provider", "Params", "Score", "tok/s*", "Quant", "Disk",
+                "Mode", "Mem %", "Ctx", "Date", "Fit", "Use Case",
             ];
             let col_name = header_names.get(app.select_column).unwrap_or(&"");
             (
@@ -3109,7 +3543,8 @@ fn status_keys_and_mode(app: &App) -> (String, String) {
             "PLAN".to_string(),
         ),
         InputMode::ProviderPopup => (
-            "  ↑↓:navigate (+Shift:speed up)  Space:toggle  a:all/none  Esc:close".to_string(),
+            "  ↑↓:navigate (+Shift:speed up)  Space:toggle  Ctrl-A:all  Ctrl-N:none  Esc:close"
+                .to_string(),
             "PROVIDERS".to_string(),
         ),
         InputMode::UseCasePopup => (
@@ -3156,6 +3591,14 @@ fn status_keys_and_mode(app: &App) -> (String, String) {
             "  Tab/jk:field  type:edit  Enter:apply  Ctrl-R:reset  Esc:close".to_string(),
             "ADV CONFIG".to_string(),
         ),
+        InputMode::DownloadManager if app.dm_confirm_delete => (
+            " y:delete  n:cancel".to_string(),
+            "CONFIRM DELETE".to_string(),
+        ),
+        InputMode::DownloadManager if app.dm_editing_dir => (
+            " Enter:apply  Ctrl-U:clear  Esc:cancel".to_string(),
+            "EDIT DIRECTORY".to_string(),
+        ),
         InputMode::DownloadManager => (
             "  Tab:section  jk:navigate  x:delete  e:edit dir  D/Esc:close".to_string(),
             "DOWNLOADS".to_string(),
@@ -3164,6 +3607,10 @@ fn status_keys_and_mode(app: &App) -> (String, String) {
             "  Tab/jk:nav  type:range  Space:toggle  Enter:apply  Ctrl-U:clear  Esc:close"
                 .to_string(),
             "FILTER".to_string(),
+        ),
+        InputMode::Benchmarks if app.bench_hw_picker_open => (
+            " ↑↓:choose  Enter:select  Esc:cancel".to_string(),
+            "HARDWARE".to_string(),
         ),
         InputMode::Benchmarks => (
             if app.bench_search_active {
@@ -3177,10 +3624,74 @@ fn status_keys_and_mode(app: &App) -> (String, String) {
             "COMMUNITY LEADERBOARD".to_string(),
         ),
         InputMode::BenchOffer => (
-            " Enter:run  Space:share toggle  Esc:skip".to_string(),
+            match app.bench_offer_state {
+                BenchOfferState::Offer => " Enter:run  Space:share toggle  Esc:skip",
+                BenchOfferState::Running => " Esc:continue in background",
+                _ => " Enter:continue  Esc:close",
+            }
+            .to_string(),
             "BENCHMARK".to_string(),
         ),
     }
+}
+
+pub(crate) fn status_progress_text(app: &App) -> Option<String> {
+    app.pull_status
+        .as_ref()
+        .map(|status| match app.pull_percent {
+            Some(pct) => format!(" {} [{:.0}%] ", status, pct),
+            None => format!(" {} ", status),
+        })
+}
+
+fn status_shows_model(app: &App) -> bool {
+    !(app.show_detail
+        || app.show_compare
+        || app.show_multi_compare
+        || app.show_plan
+        || app.show_downloads
+        || app.show_benchmarks
+        || app.show_bench)
+}
+
+pub(crate) fn status_model_area(app: &App, area: Rect) -> Option<Rect> {
+    if !status_shows_model(app) {
+        return None;
+    }
+    let fit = app.selected_fit()?;
+    let row = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas::<2>(area)[0];
+    Some(Rect::new(
+        row.x,
+        row.y,
+        row.width
+            .min(3 + UnicodeWidthStr::width(fit.model.name.as_str()) as u16),
+        row.height,
+    ))
+}
+
+fn status_footer_areas(app: &App, area: Rect) -> [Rect; 2] {
+    let footer =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas::<2>(area)[1];
+    if let Some(text) = status_progress_text(app) {
+        Layout::horizontal([
+            Constraint::Min(20),
+            Constraint::Length(text.len() as u16 + 2),
+        ])
+        .areas(footer)
+    } else {
+        [footer, Rect::default()]
+    }
+}
+
+pub(crate) fn status_progress_area(app: &App, area: Rect) -> Option<Rect> {
+    (app.pull_active.is_some() || app.pull_percent.is_some())
+        .then(|| status_footer_areas(app, area)[1])
+}
+
+pub(crate) fn status_key_area(app: &App, area: Rect) -> Rect {
+    let keys = status_footer_areas(app, area)[0];
+    let skip = status_badge_width(app).min(keys.width);
+    Rect::new(keys.x + skip, keys.y, keys.width - skip, keys.height)
 }
 
 fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
@@ -3193,13 +3704,7 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         .split(area);
 
     // Row 0: selected model full name
-    let model_line = if !app.show_detail
-        && !app.show_compare
-        && !app.show_multi_compare
-        && !app.show_plan
-        && !app.show_downloads
-        && !app.show_benchmarks
-    {
+    let model_line = if status_shows_model(app) {
         if let Some(&idx) = app.filtered_fits.get(app.selected_row) {
             let fit = &app.all_fits[idx];
             Line::from(vec![
@@ -3219,26 +3724,19 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 Style::default().fg(tc.muted),
             ))
         }
+    } else if let Some(keys) = bench_selection_keys(app) {
+        Line::from(vec![
+            Span::raw(" ".repeat(usize::from(status_badge_width(app)))),
+            Span::styled(keys, Style::default().fg(tc.muted)),
+        ])
     } else {
         Line::from("")
     };
     frame.render_widget(Paragraph::new(model_line), rows[0]);
 
     // Row 1: keybindings (with download progress if active)
-    if let Some(status) = &app.pull_status {
-        let progress_text = if let Some(pct) = app.pull_percent {
-            format!(" {} [{:.0}%] ", status, pct)
-        } else {
-            format!(" {} ", status)
-        };
-
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Min(20),
-                Constraint::Length(progress_text.len() as u16 + 2),
-            ])
-            .split(rows[1]);
+    if let Some(progress_text) = status_progress_text(app) {
+        let chunks = status_footer_areas(app, area);
 
         let status_line = Line::from(vec![
             Span::styled(
@@ -3504,17 +4002,7 @@ fn draw_params_bucket_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     frame.render_widget(paragraph, popup_area);
 }
 
-fn draw_bench_offer_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
-    let area = frame.area();
-
-    let popup_width = 64.min(area.width.saturating_sub(4));
-    let popup_height = 14.min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-    let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-    let popup_area = Rect::new(x, y, popup_width, popup_height);
-
-    frame.render_widget(Clear, popup_area);
-
+pub(crate) fn bench_offer_lines(app: &App, tc: &ThemeColors) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = vec![
         Line::from(""),
         Line::from(vec![
@@ -3651,6 +4139,22 @@ fn draw_bench_offer_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         }
     }
 
+    lines
+}
+
+fn draw_bench_offer_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
+    let area = frame.area();
+
+    let popup_width = 64.min(area.width.saturating_sub(4));
+    let popup_height = 14.min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+    let popup_area = Rect::new(x, y, popup_width, popup_height);
+
+    frame.render_widget(Clear, popup_area);
+
+    let lines = bench_offer_lines(app, tc);
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(tc.border))
@@ -3668,7 +4172,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     let area = frame.area();
 
     let popup_width = 52.min(area.width.saturating_sub(4));
-    let popup_height = (area.height - 4).min(32);
+    let popup_height = area.height.saturating_sub(4).min(32);
 
     let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
     let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
@@ -3679,6 +4183,9 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     // Entries: ("key", "description") — empty key = blank line, key without leading spaces = section header
     let help_entries: Vec<(&str, &str)> = vec![
         ("Navigation", ""),
+        ("  Mouse wheel", "Scroll list (keep selection)"),
+        ("  Left click", "Controls, hotkeys, rows and fields"),
+        ("  Double click", "Open model details"),
         ("  ↑ / k", "Move up"),
         ("  ↓ / j", "Move down"),
         ("  Enter", "Toggle detail view"),
@@ -3691,6 +4198,7 @@ fn draw_help_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         ("  a", "Cycle availability filter"),
         ("  T", "Cycle tensor-parallel filter"),
         ("  P", "Provider filter"),
+        ("  *", "Provider via a GGUF publisher"),
         ("  U", "Use case filter"),
         ("  C", "Capability filter"),
         ("  L", "License filter"),
@@ -3928,6 +4436,11 @@ fn draw_license_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     frame.render_widget(paragraph, popup_area);
 }
 
+/// Column, inside the simulation popup border, where each input value starts.
+/// Rendering, the text cursor and mouse clicks all use it, so a longer field
+/// label only needs this one change.
+pub(crate) const SIM_INPUT_COLUMN: u16 = 17;
+
 fn draw_simulation_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     let area = frame.area();
 
@@ -3955,7 +4468,11 @@ fn draw_simulation_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
 
     let fields = [
         ("  RAM (GB):", &app.sim_ram_input, SimulationField::Ram),
-        ("  VRAM (GB):", &app.sim_vram_input, SimulationField::Vram),
+        (
+            "  VRAM/GPU (GB):",
+            &app.sim_vram_input,
+            SimulationField::Vram,
+        ),
         (
             "  CPU Cores:",
             &app.sim_cpu_input,
@@ -3986,7 +4503,10 @@ fn draw_simulation_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         };
 
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<14}", label), label_style),
+            Span::styled(
+                format!("{:<width$}", label, width = SIM_INPUT_COLUMN as usize),
+                label_style,
+            ),
             Span::styled(display_val, value_style),
         ]));
     }
@@ -4036,7 +4556,7 @@ fn draw_simulation_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
         SimulationField::Vram => 2,
         SimulationField::CpuCores => 3,
     };
-    let cursor_x = inner.x + 14 + app.sim_cursor_position as u16;
+    let cursor_x = inner.x + SIM_INPUT_COLUMN + app.sim_cursor_position as u16;
     let cursor_y = inner.y + field_row;
     if cursor_x < inner.x + inner.width {
         frame.set_cursor_position((cursor_x, cursor_y));
@@ -4171,15 +4691,19 @@ fn draw_advanced_config_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
 // Download Manager view
 // ---------------------------------------------------------------------------
 
-fn draw_downloads(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
-    let chunks = Layout::default()
+pub(crate) fn download_manager_layout(area: Rect) -> [Rect; 3] {
+    Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(5), // Active download
             Constraint::Length(3), // Config
             Constraint::Min(6),    // History
         ])
-        .split(area);
+        .areas(area)
+}
+
+fn draw_downloads(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+    let chunks = download_manager_layout(area);
 
     draw_dm_active(frame, app, chunks[0], tc);
     draw_dm_config(frame, app, chunks[1], tc);
@@ -4187,11 +4711,7 @@ fn draw_downloads(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
 
     // Show delete confirmation overlay
     if app.dm_confirm_delete {
-        let popup_width = 50u16.min(area.width.saturating_sub(4));
-        let popup_height = 5u16;
-        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-        let popup_area = Rect::new(x, y, popup_width, popup_height);
+        let popup_area = centered_popup(area, 50, 5);
         frame.render_widget(Clear, popup_area);
 
         let model_name = app
@@ -4369,6 +4889,11 @@ fn draw_dm_history(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
         .iter()
         .rev()
         .enumerate()
+        .skip(
+            app.dm_history_cursor
+                .saturating_sub((area.height.saturating_sub(3) as usize).saturating_sub(1)),
+        )
+        .take(area.height.saturating_sub(3) as usize)
         .map(|(display_idx, record)| {
             let (status_text, status_color) = match &record.result {
                 DownloadResult::Success => ("✓ Done", tc.good),
@@ -4454,6 +4979,75 @@ fn format_epoch(epoch: u64) -> String {
     format!("{:04}-{:02}-{:02}", y, m + 1, remaining + 1)
 }
 
+pub(crate) fn leaderboard_notice(
+    app: &App,
+    area: Rect,
+) -> Option<(Rect, Vec<Line<'_>>, &'static str)> {
+    if app.bench_loading {
+        return None;
+    }
+    let inner = area.inner(Margin::new(1, 1));
+    let tc = app.theme.colors();
+    let action = Style::default().fg(tc.accent).underlined();
+    if let Some(err) = &app.bench_error
+        && app.bench_entries.is_empty()
+    {
+        return Some((
+            inner,
+            vec![
+                Line::from(Span::styled(
+                    "  Failed to fetch benchmarks:",
+                    Style::default().fg(tc.error),
+                )),
+                Line::from(Span::styled(
+                    format!("  {}", err),
+                    Style::default().fg(tc.muted),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  r:retry", action),
+                    Span::styled(
+                        ", or set LOCALMAXXING_API_KEY env var",
+                        Style::default().fg(tc.muted),
+                    ),
+                ]),
+            ],
+            "r",
+        ));
+    }
+    if app.bench_entries.is_empty() {
+        return Some((
+            inner,
+            vec![
+                Line::from(Span::styled(
+                    "  No benchmark results found for this hardware configuration.",
+                    Style::default().fg(tc.muted),
+                )),
+                Line::from(""),
+                Line::from(Span::styled("  H:pick a different GPU/chip", action)),
+            ],
+            "H",
+        ));
+    }
+    if app.bench_visible_indices().is_empty() && !app.bench_search_query.is_empty() {
+        let content =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas::<2>(inner)[1];
+        return Some((
+            content,
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  No results match /{}", app.bench_search_query),
+                    Style::default().fg(tc.muted),
+                )),
+                Line::from(Span::styled("  Esc:clear the search", action)),
+            ],
+            "Esc",
+        ));
+    }
+    None
+}
+
 fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColors) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -4470,46 +5064,16 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
             Style::default().fg(tc.warning),
         )));
         frame.render_widget(loading, inner);
+        if app.bench_hw_picker_open {
+            draw_bench_hw_picker(frame, app, tc);
+        }
         return;
     }
 
-    // Full-page error only when there is nothing to show — cached data and
-    // locally stored results still render, with the error in the summary line.
-    if let Some(ref err) = app.bench_error
-        && app.bench_entries.is_empty()
+    if let Some((notice_area, lines, _)) = leaderboard_notice(app, area)
+        && notice_area.y == inner.y
     {
-        let err_text = Paragraph::new(vec![
-            Line::from(Span::styled(
-                "  Failed to fetch benchmarks:",
-                Style::default().fg(tc.error),
-            )),
-            Line::from(Span::styled(
-                format!("  {}", err),
-                Style::default().fg(tc.muted),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Press r to retry, or set LOCALMAXXING_API_KEY env var",
-                Style::default().fg(tc.muted),
-            )),
-        ]);
-        frame.render_widget(err_text, inner);
-        return;
-    }
-
-    if app.bench_entries.is_empty() && !app.bench_hw_picker_open {
-        let empty = Paragraph::new(vec![
-            Line::from(Span::styled(
-                "  No benchmark results found for this hardware configuration.",
-                Style::default().fg(tc.muted),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Press H to pick a different GPU/chip",
-                Style::default().fg(tc.muted),
-            )),
-        ]);
-        frame.render_widget(empty, inner);
+        frame.render_widget(Paragraph::new(lines), notice_area);
         if app.bench_hw_picker_open {
             draw_bench_hw_picker(frame, app, tc);
         }
@@ -4671,7 +5235,7 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
                     // Your own stored results, pinned above the fetched board.
                     Cell::from(user).style(Style::default().fg(tc.accent))
                 } else if is_community {
-                    // Repo-contributed runs on identical hardware, shipped
+                    // Repo-contributed runs with matching CPU and GPU, shipped
                     // inside this build.
                     Cell::from(user).style(Style::default().fg(tc.info))
                 } else {
@@ -4703,19 +5267,8 @@ fn draw_benchmarks(frame: &mut Frame, app: &mut App, area: Rect, tc: &ThemeColor
         .split(inner);
 
     frame.render_widget(Paragraph::new(summary), chunks[0]);
-    if visible.is_empty() && !app.bench_search_query.is_empty() {
-        let no_match = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("  No results match /{}", app.bench_search_query),
-                Style::default().fg(tc.muted),
-            )),
-            Line::from(Span::styled(
-                "  Esc to clear the search",
-                Style::default().fg(tc.muted),
-            )),
-        ]);
-        frame.render_widget(no_match, chunks[1]);
+    if let Some((notice_area, lines, _)) = leaderboard_notice(app, area) {
+        frame.render_widget(Paragraph::new(lines), notice_area);
     } else {
         frame.render_widget(table, chunks[1]);
     }
@@ -4759,7 +5312,8 @@ fn draw_bench_hw_picker(frame: &mut Frame, app: &App, tc: &ThemeColors) {
 
     // Scrolling: keep cursor in view
     let scroll = if app.bench_hw_picker_cursor >= inner_height {
-        app.bench_hw_picker_cursor.saturating_sub(inner_height - 1)
+        app.bench_hw_picker_cursor
+            .saturating_sub(inner_height.saturating_sub(1))
     } else {
         0
     };
@@ -4919,7 +5473,7 @@ fn draw_filter_popup(frame: &mut Frame, app: &App, tc: &ThemeColors) {
     )));
 
     let is_sort = app.filter_field == FilterPopupField::SortDirection;
-    let dir_text = if app.filter_sort_ascending {
+    let dir_text = if app.table_sort_direction_is_ascending(app.filter_sort_ascending) {
         "Ascending ↑"
     } else {
         "Descending ↓"
@@ -5055,8 +5609,8 @@ fn bench_get_role_quality(
         .map(|rs| rs.quality)
 }
 
-fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
-    let title = match app.bench_view_mode {
+pub(crate) fn bench_title(app: &App) -> &'static str {
+    match app.bench_view_mode {
         BenchViewMode::Results => {
             if app.bench_show_detail {
                 " INFERENCE BENCH: Quality Benchmarks (j/k=scroll, Enter/q=close detail) "
@@ -5065,7 +5619,232 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
             }
         }
         BenchViewMode::Routing => " INFERENCE BENCH: Routing Matrix (r=results, q=back) ",
+    }
+}
+
+/// Terminal cells a character takes in the bench detail pane. A tab is
+/// drawn as four spaces; other control characters are dropped.
+fn bench_cell_width(c: char) -> usize {
+    if c == '\t' {
+        4
+    } else {
+        unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+    }
+}
+
+/// Cut one line of text into rows of at most `width` cells, as byte ranges
+/// of `line`. A row ends after its last space when it has one, so words stay
+/// whole unless a single word is wider than the row.
+fn bench_wrap_rows(line: &str, width: usize) -> Vec<(usize, usize)> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    // Byte index after the row's last space, and the cells used up to it.
+    let mut last_space: Option<(usize, usize)> = None;
+    for (i, c) in line.char_indices() {
+        let w = bench_cell_width(c);
+        // Checked again after a break at a space: what is left of the row
+        // fitted without this character, not necessarily with it.
+        while used + w > width && i > start {
+            match last_space {
+                Some((after, used_after)) if after > start => {
+                    rows.push((start, after));
+                    start = after;
+                    used -= used_after;
+                }
+                _ => {
+                    rows.push((start, i));
+                    start = i;
+                    used = 0;
+                }
+            }
+            last_space = None;
+        }
+        used += w;
+        if c == ' ' {
+            last_space = Some((i + 1, used));
+        }
+    }
+    rows.push((start, line.len()));
+    rows
+}
+
+/// Collects the rows of the bench detail pane that are on screen: the
+/// first `skip` rows are counted and not built.
+struct BenchRows {
+    skip: usize,
+    take: usize,
+    seen: usize,
+    lines: Vec<Line<'static>>,
+}
+
+impl BenchRows {
+    fn push(&mut self, line: impl FnOnce() -> Line<'static>) {
+        if self.seen >= self.skip && self.lines.len() < self.take {
+            self.lines.push(line());
+        }
+        self.seen += 1;
+    }
+
+    /// `text` under `prefix`, one row per wrapped line, so that every row
+    /// keeps the prefix and takes exactly one row of the pane.
+    fn push_text(&mut self, prefix: &'static str, text: &str, width: usize, style: Style) {
+        let width = width.saturating_sub(prefix.chars().count()).max(8);
+        for text_line in text.lines() {
+            for (from, to) in bench_wrap_rows(text_line, width) {
+                self.push(|| {
+                    let shown: String = text_line[from..to]
+                        .replace('\t', "    ")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    Line::from(Span::styled(format!("{prefix}{shown}"), style))
+                });
+            }
+        }
+    }
+}
+
+/// The "Full Test Rubric" section of the bench detail pane: one line per
+/// test, grouped by role, each followed by what the model answered. A test
+/// run in this session shows its whole response. One loaded from the cache
+/// only has the preview the cache keeps, shown as `Preview:` with a trailing
+/// `…` so it does not read like a response that stopped mid-sentence.
+///
+/// Whole responses make this section long and the view is redrawn many
+/// times a second, so only the `take` rows after the first `skip` are built,
+/// already wrapped to `width`.
+fn bench_rubric_lines(
+    app: &App,
+    model: &str,
+    tests: &[llmfit_core::quality::QualityResult],
+    tc: &ThemeColors,
+    width: usize,
+    skip: usize,
+    take: usize,
+) -> Vec<Line<'static>> {
+    let mut rows = BenchRows {
+        skip,
+        take,
+        seen: 0,
+        lines: Vec::new(),
     };
+    if tests.is_empty() {
+        return rows.lines;
+    }
+    let border = Style::default().fg(tc.border);
+    let muted = Style::default().fg(tc.muted);
+    let role_end = || {
+        Line::from(Span::styled(
+            "  └────────────────────────────────────────────────",
+            border,
+        ))
+    };
+    rows.push(|| Line::from(""));
+    rows.push(|| {
+        Line::from(Span::styled(
+            "  ── Full Test Rubric ──",
+            Style::default().fg(tc.title).add_modifier(Modifier::BOLD),
+        ))
+    });
+    rows.push(|| Line::from(""));
+
+    let mut current_role: &str = "";
+    for (index, t) in tests.iter().enumerate() {
+        if rows.lines.len() >= rows.take {
+            // The pane is full: nothing below it is drawn.
+            return rows.lines;
+        }
+        if t.role != current_role {
+            if !current_role.is_empty() {
+                rows.push(role_end);
+            }
+            current_role = &t.role;
+            rows.push(|| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("  ┌─ {} ", t.role.to_uppercase()),
+                        Style::default().fg(tc.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("─".repeat(50), border),
+                ])
+            });
+        }
+
+        rows.push(|| {
+            let q_color = bench_score_color(t.quality, tc);
+            let status = if t.error.is_some() {
+                "ERR"
+            } else if t.quality >= 7.0 {
+                " ✓ "
+            } else if t.quality >= 4.0 {
+                " ~ "
+            } else {
+                " ✗ "
+            };
+            let status_color = if t.error.is_some() {
+                tc.error
+            } else if t.quality >= 7.0 {
+                tc.good
+            } else if t.quality >= 4.0 {
+                tc.warning
+            } else {
+                tc.error
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("  │  {:<28}", t.test_name),
+                    Style::default().fg(tc.fg),
+                ),
+                Span::styled(status, Style::default().fg(status_color)),
+                Span::styled(
+                    format!("  Q:{:>4.1}", t.quality),
+                    Style::default().fg(q_color),
+                ),
+                Span::styled(format!("  {:>6.1}t/s", t.tok_per_sec), muted),
+                Span::styled(format!("  {:>5.1}s", t.wall_time_sec), muted),
+            ])
+        });
+
+        if let Some(e) = &t.error {
+            rows.push_text(
+                "  │      ",
+                &format!("Error: {e}"),
+                width,
+                Style::default().fg(tc.error),
+            );
+            continue;
+        }
+        // A preview shorter than the limit is the whole response already.
+        let whole = app
+            .bench_full_response(model, index, &t.response_preview)
+            .or_else(|| {
+                (t.response_preview.chars().count() < crate::tui_app::BENCH_PREVIEW_CHARS)
+                    .then_some(t.response_preview.as_str())
+            });
+        match whole {
+            Some(response) if !response.trim().is_empty() => {
+                rows.push(|| Line::from(Span::styled("  │      Response:", muted)));
+                rows.push_text("  │        ", response.trim_end(), width, muted);
+            }
+            Some(_) => {}
+            None => {
+                let one_line: String = t
+                    .response_preview
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                rows.push_text("  │      ", &format!("Preview: {one_line}…"), width, muted);
+            }
+        }
+    }
+    rows.push(role_end);
+    rows.lines
+}
+
+fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
+    let title = bench_title(app);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -5091,13 +5870,6 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 width: inner.width,
                 height: progress_height.min(inner.height),
             };
-            let remaining = Rect {
-                x: inner.x,
-                y: inner.y + progress_area.height,
-                width: inner.width,
-                height: inner.height.saturating_sub(progress_area.height),
-            };
-
             // ── Progress line ──
             let spinner_display = if app.bench_running {
                 format!("{} ", spinner_char)
@@ -5129,15 +5901,7 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
             frame.render_widget(progress_line, progress_area);
 
             // ── Split remaining area: table top, detail bottom ──
-            let (table_area, detail_area) = if app.bench_show_detail {
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-                    .split(remaining);
-                (chunks[0], Some(chunks[1]))
-            } else {
-                (remaining, None)
-            };
+            let (table_area, detail_area) = bench_results_layout(area, app.bench_show_detail);
 
             // ── Build Table widget ──
             if app.bench_model_status.is_empty() && !app.bench_running {
@@ -5179,11 +5943,20 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                     "long-context",
                 ];
 
-                let rows: Vec<Row> = app
-                    .bench_model_status
+                // Keep only the rows that fit in the current table. The
+                // viewport follows selection because drawing is stateless.
+                let viewport = model_table_viewport(
+                    app.bench_model_status.len(),
+                    app.bench_selected_row,
+                    app.bench_table_offset,
+                    usize::from(table_area.height.saturating_sub(1)),
+                    true,
+                );
+                let rows: Vec<Row> = app.bench_model_status[viewport.clone()]
                     .iter()
                     .enumerate()
-                    .map(|(i, ms)| {
+                    .map(|(local_i, ms)| {
+                        let i = viewport.start + local_i;
                         let result = app.bench_results.iter().find(|r| r.model == ms.name);
 
                         let marker = if i == selected_row { "▶" } else { " " };
@@ -5238,8 +6011,11 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                             .map(|v| bench_score_color(v, tc))
                             .unwrap_or(tc.muted);
 
+                        let skipped = app.bench_skipped.contains(&ms.name);
                         let current = if ms.state == crate::tui_app::BenchModelState::Running {
                             ms.current_role.clone()
+                        } else if skipped {
+                            "skipped".into()
                         } else if ms.state == crate::tui_app::BenchModelState::Complete {
                             "done".into()
                         } else {
@@ -5253,12 +6029,14 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                         };
 
                         let status_icon = match ms.state {
+                            _ if skipped => "-".to_string(),
                             crate::tui_app::BenchModelState::Pending => "⏳".to_string(),
                             crate::tui_app::BenchModelState::Running => spinner_char.to_string(),
                             crate::tui_app::BenchModelState::Complete => "✓".to_string(),
                             crate::tui_app::BenchModelState::Error => "✗".to_string(),
                         };
                         let status_color = match ms.state {
+                            _ if skipped => tc.muted,
                             crate::tui_app::BenchModelState::Complete => tc.good,
                             crate::tui_app::BenchModelState::Running => tc.accent,
                             crate::tui_app::BenchModelState::Error => tc.error,
@@ -5385,6 +6163,9 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                 let result = app.bench_results.iter().find(|r| r.model == ms.name);
 
                 let mut detail_lines: Vec<Line> = Vec::new();
+                // The tests listed under the summary, with the model they
+                // belong to.
+                let mut rubric: Option<(&str, &[llmfit_core::quality::QualityResult])> = None;
 
                 if let Some(result) = result {
                     detail_lines.push(Line::from(vec![
@@ -5471,92 +6252,26 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                     }
 
                     // ── Full test rubric grouped by role ──
-                    if !result.test_results.is_empty() {
-                        detail_lines.push(Line::from(""));
-                        detail_lines.push(Line::from(Span::styled(
-                            "  ── Full Test Rubric ──",
-                            Style::default().fg(tc.title).add_modifier(Modifier::BOLD),
-                        )));
-                        detail_lines.push(Line::from(""));
-
-                        let mut current_role = String::new();
-                        for t in &result.test_results {
-                            if t.role != current_role {
-                                if !current_role.is_empty() {
-                                    detail_lines.push(Line::from(Span::styled(
-                                        "  └────────────────────────────────────────────────",
-                                        Style::default().fg(tc.border),
-                                    )));
-                                }
-                                current_role = t.role.clone();
-                                detail_lines.push(Line::from(vec![
-                                    Span::styled(
-                                        format!("  ┌─ {} ", t.role.to_uppercase()),
-                                        Style::default().fg(tc.accent).add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::styled("─".repeat(50), Style::default().fg(tc.border)),
-                                ]));
-                            }
-
-                            let q_color = bench_score_color(t.quality, tc);
-                            let status = if t.error.is_some() {
-                                "ERR"
-                            } else if t.quality >= 7.0 {
-                                " ✓ "
-                            } else if t.quality >= 4.0 {
-                                " ~ "
-                            } else {
-                                " ✗ "
-                            };
-                            let status_color = if t.error.is_some() {
-                                tc.error
-                            } else if t.quality >= 7.0 {
-                                tc.good
-                            } else if t.quality >= 4.0 {
-                                tc.warning
-                            } else {
-                                tc.error
-                            };
-
-                            detail_lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("  │  {:<28}", t.test_name),
-                                    Style::default().fg(tc.fg),
-                                ),
-                                Span::styled(status, Style::default().fg(status_color)),
-                                Span::styled(
-                                    format!("  Q:{:>4.1}", t.quality),
-                                    Style::default().fg(q_color),
-                                ),
-                                Span::styled(
-                                    format!("  {:>6.1}t/s", t.tok_per_sec),
-                                    Style::default().fg(tc.muted),
-                                ),
-                                Span::styled(
-                                    format!("  {:>5.1}s", t.wall_time_sec),
-                                    Style::default().fg(tc.muted),
-                                ),
-                            ]));
-
-                            if let Some(e) = &t.error {
-                                detail_lines.push(Line::from(Span::styled(
-                                    format!("  │      Error: {}", e),
-                                    Style::default().fg(tc.error),
-                                )));
-                            } else if !t.response_preview.is_empty() {
-                                detail_lines.push(Line::from(Span::styled(
-                                    format!("  │      Preview: {}…", &t.response_preview),
-                                    Style::default().fg(tc.muted),
-                                )));
-                            }
-                        }
-                        if !result.test_results.is_empty() {
-                            detail_lines.push(Line::from(Span::styled(
-                                "  └────────────────────────────────────────────────",
-                                Style::default().fg(tc.border),
-                            )));
-                        }
-                    }
+                    rubric = Some((result.model.as_str(), result.test_results.as_slice()));
+                } else if ms.name == app.bench_live_model && !app.bench_live_tests.is_empty() {
+                    // The model in flight: the tests it has finished so far.
+                    detail_lines.push(Line::from(vec![
+                        Span::styled("  Model: ", Style::default().fg(tc.muted)),
+                        Span::styled(
+                            ms.name.as_str(),
+                            Style::default().fg(tc.accent).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    let done = app.bench_live_tests.len();
+                    detail_lines.push(Line::from(Span::styled(
+                        format!(
+                            "  Running: {} {} done so far",
+                            done,
+                            if done == 1 { "test" } else { "tests" }
+                        ),
+                        Style::default().fg(tc.fg),
+                    )));
+                    rubric = Some((ms.name.as_str(), app.bench_live_tests.as_slice()));
                 } else {
                     detail_lines.push(Line::from(Span::styled(
                         format!("  {} — pending or no results yet.", ms.name),
@@ -5564,10 +6279,25 @@ fn draw_bench(frame: &mut Frame, app: &App, area: Rect, tc: &ThemeColors) {
                     )));
                 }
 
-                let scroll = app.live_bench_scroll as u16;
-                let paragraph = Paragraph::new(detail_lines)
-                    .scroll((scroll, 0))
-                    .wrap(Wrap { trim: false });
+                // Scrolling drops whole lines from the top. The rubric can be
+                // thousands of rows of responses, so it is built for the rows
+                // on screen only, instead of scrolling a paragraph that
+                // would wrap everything above them on every frame.
+                let scroll = app.live_bench_scroll;
+                let summary_len = detail_lines.len();
+                let mut visible: Vec<Line> = detail_lines.into_iter().skip(scroll).collect();
+                if let Some((model, tests)) = rubric {
+                    visible.extend(bench_rubric_lines(
+                        app,
+                        model,
+                        tests,
+                        tc,
+                        det_area.width as usize,
+                        scroll.saturating_sub(summary_len),
+                        det_area.height as usize,
+                    ));
+                }
+                let paragraph = Paragraph::new(visible).wrap(Wrap { trim: false });
                 frame.render_widget(paragraph, det_area);
             }
         }
@@ -5714,6 +6444,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_viewport_matches_full_table_navigation_and_resize() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut full_state = TableState::default();
+        let mut offset = 0;
+        // Down/up, page jumps, last/first row, resize, and a shrinking filter.
+        for (len, selected, height) in [
+            (100, 0, 10),
+            (100, 1, 10),
+            (100, 7, 10),
+            (100, 8, 10),
+            (100, 50, 10),
+            (100, 49, 10),
+            (100, 99, 10),
+            (100, 99, 20),
+            (100, 99, 5),
+            (100, 0, 5),
+            (3, 2, 10),
+            (1, 0, 10),
+            (0, 0, 10),
+            (100, 50, 10),
+        ] {
+            let mut full = Terminal::new(TestBackend::new(30, height)).expect("full table");
+            let mut window = Terminal::new(TestBackend::new(30, height)).expect("window table");
+            let range = model_table_viewport(len, selected, offset, usize::from(height - 3), true);
+            let make_table = |range: std::ops::Range<usize>| {
+                Table::new(
+                    range.map(|i| Row::new([format!("Model {i}")])),
+                    [Constraint::Min(10)],
+                )
+                .header(Row::new(["Models"]))
+                .block(Block::default().borders(Borders::ALL))
+                .highlight_symbol("▶ ")
+                .row_highlight_style(Style::default().bg(Color::Blue))
+            };
+            full_state.select((len > 0).then_some(selected));
+            let mut local_state = TableState::default();
+            local_state.select((len > 0).then(|| selected - range.start));
+            full.draw(|f| f.render_stateful_widget(make_table(0..len), f.area(), &mut full_state))
+                .expect("full frame");
+            window
+                .draw(|f| {
+                    f.render_stateful_widget(make_table(range.clone()), f.area(), &mut local_state)
+                })
+                .expect("window frame");
+            assert_eq!(
+                full.backend().buffer(),
+                window.backend().buffer(),
+                "len={len}, selected={selected}, height={height}"
+            );
+            offset = range.start;
+            assert_eq!(offset, full_state.offset());
+        }
+    }
+
+    /// The multi-compare view highlighted a refused (Too Tight) model's
+    /// higher score as the best; only runnable models can win.
+    #[test]
+    fn multi_compare_best_score_ignores_too_tight_models() {
+        let node = llmfit_core::cluster::ClusterNode {
+            hostname: "n".to_string(),
+            ip: "10.0.0.1".to_string(),
+            gpu_name: "NVIDIA A100-SXM4-80GB".to_string(),
+            gpu_vram_gb: 80.0,
+            total_ram_gb: 256.0,
+            cpu_cores: 32,
+            gpu_count: 1,
+            unified_memory: false,
+            is_head: true,
+            backend: Some(llmfit_core::hardware::GpuBackend::Cuda),
+        };
+        let specs = llmfit_core::cluster::ClusterConfig::from_nodes("10.0.0.1", vec![node])
+            .to_system_specs();
+        let db = llmfit_core::models::ModelDatabase::new();
+        let base = ModelFit::analyze(&db.get_all_models()[0], &specs);
+        let mut refused = base.clone();
+        refused.fit_level = FitLevel::TooTight;
+        refused.score = 90.0;
+        let mut good = base.clone();
+        good.fit_level = FitLevel::Good;
+        good.score = 70.0;
+        assert_eq!(best_runnable_score(&[&refused, &good]), Some(70.0));
+        assert_eq!(best_runnable_score(&[&refused]), None);
+    }
+
+    #[test]
+    fn model_viewport_handles_no_room_for_rows() {
+        assert_eq!(model_table_viewport(0, 0, 0, 0, true), 0..0);
+        assert_eq!(model_table_viewport(100, 50, 40, 0, true), 40..40);
+        assert_eq!(model_table_viewport(3, 99, 99, 1, true), 2..3);
+    }
+
+    #[test]
     fn truncate_str_handles_multibyte_utf8() {
         // ASCII — no truncation needed
         assert_eq!(truncate_str("hello", 10), "hello");
@@ -5774,6 +6597,37 @@ mod tests {
         assert_eq!(
             provider_cell("optimum-intel-internal-testing", None, PROVIDER_COL_WIDTH),
             "optimum-intel-internal-testing"
+        );
+    }
+
+    #[test]
+    fn gguf_marker_is_the_same_in_list_pane_and_legend() {
+        let cell = provider_cell("Alibaba", Some("unsloth"), PROVIDER_COL_WIDTH);
+        let pane = gguf_source_label("unsloth", true);
+        assert!(cell.ends_with(GGUF_MARKER));
+        assert!(pane.starts_with(GGUF_MARKER));
+        assert!(gguf_marker_legend().trim_start().starts_with(GGUF_MARKER));
+        // An unmatched source keeps the column aligned with a space.
+        let plain = gguf_source_label("unsloth", false);
+        assert!(plain.starts_with(' '));
+        assert_eq!(plain.width(), pane.width());
+    }
+
+    #[test]
+    fn best_quant_text_flags_an_mlx_estimate_on_a_gguf_matched_row() {
+        use llmfit_core::fit::InferenceRuntime;
+        assert_eq!(
+            best_quant_text("mlx-8bit", InferenceRuntime::Mlx, Some("unsloth")),
+            " mlx-8bit (MLX estimate; unsloth publishes GGUF for llama.cpp)"
+        );
+        // No GGUF match, or a llama.cpp fit: unchanged text.
+        assert_eq!(
+            best_quant_text("mlx-8bit", InferenceRuntime::Mlx, None),
+            " mlx-8bit (for this hardware)"
+        );
+        assert_eq!(
+            best_quant_text("Q4_K_M", InferenceRuntime::LlamaCpp, Some("unsloth")),
+            " Q4_K_M (for this hardware)"
         );
     }
 
@@ -5858,5 +6712,179 @@ mod tests {
             visible_dm_dir_input(input, input.len(), (DM_MODELS_DIR_LABEL.len() + 8) as u16),
             ("二三四".to_string(), 6)
         );
+    }
+
+    /// Width of the detail pane's label gutter, e.g. `"  Baseline Est:"`.
+    const DETAIL_LABEL_WIDTH: usize = 15;
+
+    /// The left detail pane is 55% of the terminal minus 2 border columns. On
+    /// an 80-column terminal that is 42, leaving 27 columns for a value.
+    const NARROW_DETAIL_VALUE_WIDTH: usize = (80 * 55 / 100) - 2 - DETAIL_LABEL_WIDTH;
+
+    #[test]
+    fn prefill_detail_rows_report_both_figures_when_estimated() {
+        let rows = prefill_detail_rows(Some(512.0), Some(16.0));
+        assert_eq!(
+            rows.len(),
+            2,
+            "expected a prefill row and a TTFT row: {rows:?}"
+        );
+        assert!(rows[0].0.contains("Prefill"), "row 0 mislabelled: {rows:?}");
+        assert!(
+            rows[0].1.contains("512"),
+            "prefill throughput missing: {rows:?}"
+        );
+        assert!(rows[1].0.contains("TTFT"), "row 1 mislabelled: {rows:?}");
+        assert!(rows[1].1.contains("16"), "TTFT value missing: {rows:?}");
+    }
+
+    #[test]
+    fn prefill_detail_rows_say_not_estimated_when_either_figure_is_missing() {
+        // Mirrors display.rs: prefill and TTFT are computed together from
+        // gpu_compute_tflops_fp16, so a half-populated pair is still "unknown",
+        // never a zero that would read as "immeasurably slow" (issue #969).
+        for (prefill, ttft) in [(None, None), (Some(512.0), None), (None, Some(16.0))] {
+            let rows = prefill_detail_rows(prefill, ttft);
+            assert_eq!(rows.len(), 1, "unknown prefill needs one row: {rows:?}");
+            assert_eq!(rows[0].1, "not estimated");
+        }
+    }
+
+    #[test]
+    fn prefill_detail_rows_fit_a_narrow_detail_pane() {
+        // The full CLI sentence is 78 columns and would wrap here, which is
+        // half of what issue #974 is about. Check implausibly large values, so
+        // the budget holds for anything real hardware can produce.
+        for (prefill, ttft) in [
+            (Some(99_999.0), Some(99_999.0)),
+            (Some(512.0), Some(16.0)),
+            (None, None),
+        ] {
+            for (label, value) in prefill_detail_rows(prefill, ttft) {
+                assert_eq!(
+                    label.chars().count(),
+                    DETAIL_LABEL_WIDTH,
+                    "{label:?} must fill the label gutter so the pane stays aligned"
+                );
+                assert!(
+                    value.chars().count() <= NARROW_DETAIL_VALUE_WIDTH,
+                    "{value:?} is {} columns, over the {NARROW_DETAIL_VALUE_WIDTH} \
+                     available in an 80-column terminal",
+                    value.chars().count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn confidence_labels_fit_a_narrow_detail_pane() {
+        // The detail pane carries the full label (the table carries the short
+        // code), so the widest label must still fit the narrow pane.
+        for variant in [
+            llmfit_core::EstimateConfidence::MeasuredLocal,
+            llmfit_core::EstimateConfidence::MeasuredCommunity,
+            llmfit_core::EstimateConfidence::Calibrated,
+            llmfit_core::EstimateConfidence::Estimated,
+            llmfit_core::EstimateConfidence::Unsupported,
+        ] {
+            let label = variant.label();
+            assert!(
+                label.chars().count() <= NARROW_DETAIL_VALUE_WIDTH,
+                "{label:?} is {} columns, over the {NARROW_DETAIL_VALUE_WIDTH} \
+                 available in an 80-column terminal",
+                label.chars().count()
+            );
+        }
+    }
+
+    fn wrapped(line: &str, width: usize) -> Vec<&str> {
+        bench_wrap_rows(line, width)
+            .into_iter()
+            .map(|(from, to)| &line[from..to])
+            .collect()
+    }
+
+    #[test]
+    fn bench_wrap_keeps_words_whole_and_loses_nothing() {
+        let line = "the quick brown fox jumps over the lazy dog";
+        let rows = wrapped(line, 10);
+        assert_eq!(
+            rows,
+            vec![
+                "the quick ",
+                "brown fox ",
+                "jumps ",
+                "over the ",
+                "lazy dog"
+            ]
+        );
+        assert_eq!(rows.concat(), line);
+
+        // The space a row breaks on counts in its width.
+        for row in &rows {
+            assert!(row.chars().count() <= 10, "{row:?}");
+        }
+        assert_eq!(wrapped("", 10), vec![""]);
+        assert_eq!(wrapped("short", 10), vec!["short"]);
+        assert_eq!(wrapped("exactly-10", 10), vec!["exactly-10"]);
+    }
+
+    #[test]
+    fn bench_wrap_cuts_a_word_wider_than_the_row() {
+        let line = "x".repeat(25);
+        assert_eq!(
+            wrapped(&line, 10),
+            vec!["x".repeat(10), "x".repeat(10), "x".repeat(5)]
+        );
+        // After a long word, the next break is found from the new row.
+        let rows = wrapped("aaaaaaaaaaaa bb cc", 5);
+        assert_eq!(rows.concat(), "aaaaaaaaaaaa bb cc");
+        assert_eq!(rows, vec!["aaaaa", "aaaaa", "aa ", "bb cc"]);
+    }
+
+    #[test]
+    fn bench_wrap_counts_cells_not_characters() {
+        // A tab is drawn as four spaces, a wide character takes two cells.
+        assert_eq!(wrapped("\ta\tb", 6), vec!["\ta", "\tb"]);
+        assert_eq!(wrapped("日本語日本語", 6), vec!["日本語", "日本語"]);
+        // A zero width never loops: every row takes at least a character.
+        assert_eq!(wrapped("ab", 0), vec!["a", "b"]);
+    }
+
+    /// Cells a row takes, as the pane draws it.
+    fn cells(row: &str) -> usize {
+        row.chars().map(bench_cell_width).sum()
+    }
+
+    #[test]
+    fn bench_wrap_fits_the_row_left_after_a_break_at_a_space() {
+        // The row breaks at its only space when the wide character comes,
+        // and what is left is still too wide with it: it has to break again.
+        let line = format!(" {}日x", "a".repeat(66));
+        let rows = wrapped(&line, 67);
+        assert_eq!(rows.concat(), line);
+        assert_eq!(
+            rows,
+            vec![" ".to_string(), "a".repeat(66), "日x".to_string()]
+        );
+        for row in &rows {
+            assert!(cells(row) <= 67, "{row:?}");
+        }
+
+        // The same with a tab, and no row over the width for a mix of
+        // spaces, tabs and wide characters at several widths.
+        let line = format!("x {}\ty", "b".repeat(8));
+        for row in wrapped(&line, 10) {
+            assert!(cells(row) <= 10, "{row:?}");
+        }
+        let mixed = "ab 日本語\tcd  efgh 語語語語 ij\t\tk lmnopqrstu v";
+        for width in 2..=20 {
+            let rows = wrapped(mixed, width);
+            assert_eq!(rows.concat(), mixed);
+            for row in rows {
+                // A single character wider than the row is the only excess.
+                assert!(cells(row) <= width.max(4), "{width} {row:?}");
+            }
+        }
     }
 }

@@ -20,7 +20,7 @@
 //! output on stdout.
 
 use crate::bench::BenchResult;
-use crate::hardware::SystemSpecs;
+use crate::hardware::{PcieLink, SystemSpecs};
 use base64::Engine;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -35,6 +35,14 @@ const SUBMISSION_DIR: &str = "llmfit-core/data/community";
 const SCHEMA_VERSION: u32 = 1;
 const USER_AGENT: &str = concat!("llmfit/", env!("CARGO_PKG_VERSION"));
 const API: &str = "https://api.github.com";
+/// Upper bound on each GitHub request (connect, send, response and body).
+/// ureq has no default timeout, so without this a connection that is accepted
+/// but never answered blocks `bench --share` and the TUI share modal forever.
+const GITHUB_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(30)
+};
 
 /// Public OAuth App client id used for the device flow (the "llmfit" OAuth
 /// App, device flow enabled). This is **not** a secret — the device flow
@@ -84,6 +92,8 @@ struct HwPayload {
     cpu_cores: usize,
     ram_gb: f64,
     os: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pcie_links: Vec<PcieLink>,
 }
 
 #[derive(Serialize)]
@@ -160,7 +170,10 @@ fn build_submission(results: &[BenchResult], specs: &SystemSpecs) -> Submission 
     let results = results
         .iter()
         .map(|r| ResultPayload {
-            model: r.model.clone(),
+            // For the llamacpp provider `r.model` is the id reported by
+            // llama-server, which is usually the absolute path of the loaded
+            // GGUF. Store the bare file name instead (#819).
+            model: strip_gguf_path(&r.model),
             provider: r.provider.clone(),
             num_runs: r.summary.num_runs,
             avg_tps: round2(r.summary.avg_tps),
@@ -190,6 +203,7 @@ fn build_submission(results: &[BenchResult], specs: &SystemSpecs) -> Submission 
             cpu_cores: specs.total_cpu_cores,
             ram_gb: round2(specs.total_ram_gb),
             os: os_name(),
+            pcie_links: crate::benchmarks::benchmark_pcie_links(specs),
         },
         results,
     }
@@ -283,11 +297,14 @@ pub struct StoredBenchmark {
 }
 
 impl StoredBenchmark {
-    /// Whether this run was recorded on hardware matching `specs` (same CPU
-    /// and GPU). Measurements from a previous machine configuration must not
-    /// override or calibrate estimates for the current one.
+    /// Return the PCIe evidence for a CPU and GPU match.
+    pub fn match_grade(&self, specs: &SystemSpecs) -> Option<crate::benchmarks::HardwareMatch> {
+        crate::benchmarks::hardware_payload_match_grade(&self.payload["hardware"], specs)
+    }
+
+    /// Match CPU and GPU names. Compare PCIe widths when both sides have them.
     pub fn matches_hardware(&self, specs: &SystemSpecs) -> bool {
-        crate::benchmarks::hardware_payload_matches(&self.payload["hardware"], specs)
+        self.match_grade(specs).is_some()
     }
 
     /// One line per benchmark result: `model via provider — N tok/s`.
@@ -320,6 +337,50 @@ fn store_root() -> Option<PathBuf> {
     Some(dirs::data_local_dir()?.join("llmfit").join("benchmarks"))
 }
 
+/// llama-server reports the value of its `-m/--model` argument, usually an
+/// absolute filesystem path to a GGUF, as the model id in its
+/// OpenAI-compatible `/v1/models` listing, and that id ends up verbatim in
+/// `BenchResult::model`. Keep only the file name when the value is a path to
+/// a `.gguf` file, so no machine-specific directory (often a username) leaks
+/// into a stored submission (#819). Every other id shape (Ollama tags,
+/// HF-style `org/model` ids from vLLM or MLX, bare file names) passes
+/// through unchanged.
+///
+/// Only ids that look like absolute paths are stripped (leading `/` or `\\`,
+/// or a Windows drive letter), so Hub-style references such as
+/// `hf.co/org/repo/file.gguf` keep their namespace: they contain separators
+/// and end in `.gguf` but carry nothing machine-specific. Splits on both
+/// separator kinds, like `tag_matches_model` does: a Windows path can show
+/// up verbatim in the listing.
+fn strip_gguf_path(id: &str) -> String {
+    let is_absolute = id.starts_with('/')
+        || id.starts_with('\\')
+        || matches!(id.as_bytes(), [_, b':', b'/' | b'\\', ..]);
+    if is_absolute && id.to_ascii_lowercase().ends_with(".gguf") {
+        id.rsplit(['/', '\\']).next().unwrap_or(id).to_string()
+    } else {
+        id.to_string()
+    }
+}
+
+/// Rewrite absolute GGUF paths left in the `model` field of a stored payload.
+/// New payloads are normalised in `build_submission`, but stores written by
+/// older binaries still carry paths (#819). Scrubbing at load time means the
+/// share listing, the `--dry-run` preview and the upload all agree, and no
+/// machine-specific path leaves the machine.
+fn sanitize_stored_payload(payload: &mut Value) {
+    if let Some(results) = payload.get_mut("results").and_then(Value::as_array_mut) {
+        for r in results {
+            if let Some(model) = r["model"].as_str() {
+                let stripped = strip_gguf_path(model);
+                if stripped != model {
+                    r["model"] = Value::String(stripped);
+                }
+            }
+        }
+    }
+}
+
 fn read_store(subdir: &str) -> Vec<StoredBenchmark> {
     let Some(dir) = store_root().map(|r| r.join(subdir)) else {
         return Vec::new();
@@ -334,8 +395,9 @@ fn read_store(subdir: &str) -> Vec<StoredBenchmark> {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 return None;
             }
-            let payload: Value =
+            let mut payload: Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+            sanitize_stored_payload(&mut payload);
             Some(StoredBenchmark { path, payload })
         })
         .collect();
@@ -389,12 +451,11 @@ pub fn mark_shared(stored: &[StoredBenchmark]) {
     }
 }
 
-/// Index of the user's own benchmark runs (pending and shared), used to
-/// annotate fit rows: a throughput measured on THIS machine is ground truth
-/// and takes priority over community medians and formula estimates.
+/// Index of the user's stored benchmark runs, pending and shared.
+/// Local runs take priority over community medians and formula estimates.
 pub struct LocalBenchIndex {
-    /// (provider model tag, tok/s), newest run first.
-    entries: Vec<(String, f64)>,
+    /// (provider model tag, tok/s, PCIe match), newest run first.
+    entries: Vec<(String, f64, crate::benchmarks::HardwareMatch)>,
 }
 
 impl LocalBenchIndex {
@@ -402,19 +463,19 @@ impl LocalBenchIndex {
     /// `specs`. Returns `None` when nothing qualifies so callers can skip
     /// per-model lookups entirely.
     pub fn load(specs: &SystemSpecs) -> Option<Self> {
-        let mut entries: Vec<(String, f64)> = Vec::new();
+        let mut entries = Vec::new();
         for s in shared_benchmarks().into_iter().chain(pending_benchmarks()) {
-            if !s.matches_hardware(specs) {
+            let Some(match_grade) = s.match_grade(specs) else {
                 continue;
-            }
+            };
             let Some(results) = s.payload["results"].as_array() else {
                 continue;
             };
             for r in results {
                 if let (Some(model), Some(tps)) = (r["model"].as_str(), r["avgTps"].as_f64())
-                    && tps > 0.0
+                    && crate::bench::is_plausible_tps(tps)
                 {
-                    entries.push((model.to_string(), tps));
+                    entries.push((model.to_string(), tps, match_grade));
                 }
             }
         }
@@ -423,20 +484,31 @@ impl LocalBenchIndex {
         (!entries.is_empty()).then_some(Self { entries })
     }
 
-    /// Most recent locally measured tok/s for a catalog model, if any stored
-    /// run's provider tag matches it.
+    /// Prefer exact PCIe matches for this model. Use the newest run in that grade.
     pub fn lookup(&self, model_hf_name: &str) -> Option<crate::benchmarks::MeasuredTps> {
-        let matches: Vec<f64> = self
+        use crate::benchmarks::HardwareMatch;
+
+        let matching: Vec<&(String, f64, HardwareMatch)> = self
             .entries
             .iter()
-            .filter(|(tag, _)| crate::providers::tag_matches_model(tag, model_hf_name))
-            .map(|(_, tps)| *tps)
+            .filter(|(tag, _, _)| crate::providers::tag_matches_model(tag, model_hf_name))
+            .collect();
+        let match_grade = matching
+            .iter()
+            .any(|(_, _, grade)| *grade == HardwareMatch::ExactPcie)
+            .then_some(HardwareMatch::ExactPcie)
+            .or_else(|| matching.first().map(|_| HardwareMatch::Legacy))?;
+        let matches: Vec<f64> = matching
+            .into_iter()
+            .filter(|(_, _, grade)| *grade == match_grade)
+            .map(|(_, tps, _)| *tps)
             .collect();
         Some(crate::benchmarks::MeasuredTps {
             tok_s: *matches.first()?,
             sample_count: matches.len() as u32,
             hardware_label: "this machine".to_string(),
             source: crate::benchmarks::MeasuredSource::LocalBench,
+            match_grade: Some(match_grade),
         })
     }
 }
@@ -834,6 +906,7 @@ pub fn device_flow_start(client_id: &str) -> Result<DeviceAuth, String> {
     let resp = ureq::post("https://github.com/login/device/code")
         .config()
         .http_status_as_error(false)
+        .timeout_global(Some(GITHUB_TIMEOUT))
         .build()
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
@@ -864,6 +937,7 @@ pub fn device_flow_poll(client_id: &str, device_code: &str) -> Result<DevicePoll
     let resp = ureq::post("https://github.com/login/oauth/access_token")
         .config()
         .http_status_as_error(false)
+        .timeout_global(Some(GITHUB_TIMEOUT))
         .build()
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
@@ -931,6 +1005,7 @@ fn api(method: &str, url: &str, token: &str, body: Option<&Value>) -> Result<(u1
         "GET" => ureq::get(url)
             .config()
             .http_status_as_error(false)
+            .timeout_global(Some(GITHUB_TIMEOUT))
             .build()
             .header("Authorization", &auth)
             .header("Accept", "application/vnd.github+json")
@@ -940,6 +1015,7 @@ fn api(method: &str, url: &str, token: &str, body: Option<&Value>) -> Result<(u1
         "POST" => ureq::post(url)
             .config()
             .http_status_as_error(false)
+            .timeout_global(Some(GITHUB_TIMEOUT))
             .build()
             .header("Authorization", &auth)
             .header("Accept", "application/vnd.github+json")
@@ -949,6 +1025,7 @@ fn api(method: &str, url: &str, token: &str, body: Option<&Value>) -> Result<(u1
         "PUT" => ureq::put(url)
             .config()
             .http_status_as_error(false)
+            .timeout_global(Some(GITHUB_TIMEOUT))
             .build()
             .header("Authorization", &auth)
             .header("Accept", "application/vnd.github+json")
@@ -968,6 +1045,28 @@ fn api(method: &str, url: &str, token: &str, body: Option<&Value>) -> Result<(u1
 fn api_error(status: u16, body: &Value) -> String {
     let msg = body["message"].as_str().unwrap_or("unknown error");
     format!("GitHub API returned {status}: {msg}")
+}
+
+/// Error for a write to the user's own fork that GitHub refused.
+///
+/// GitHub answers 404 (not 403) when a token may read a repository but has no
+/// write access to it, so a bare `api_error` here reads as "your fork does not
+/// exist" when the real cause is almost always token scope: `GITHUB_TOKEN` /
+/// `GH_TOKEN` short-circuits the device flow and is only checked against
+/// `GET /user`, which any valid token passes.
+fn write_denied_error(status: u16, body: &Value, login: &str) -> String {
+    let base = api_error(status, body);
+    if status != 404 && status != 403 {
+        return base;
+    }
+    format!(
+        "{base}\n  \
+         The token is authenticated as {login} but cannot write to \
+         {login}/{UPSTREAM_REPO}.\n  \
+         If GITHUB_TOKEN or GH_TOKEN is set, llmfit uses it as-is: unset it and \
+         retry to log in via the device flow (which requests public_repo), or \
+         give that token write access to your fork."
+    )
 }
 
 fn whoami(token: &str) -> Result<String, String> {
@@ -990,7 +1089,7 @@ fn ensure_fork(token: &str, login: &str) -> Result<(), String> {
         None,
     )?;
     if !(200..300).contains(&status) {
-        return Err(api_error(status, &body));
+        return Err(write_denied_error(status, &body, login));
     }
 
     // Forking is asynchronous; poll until the fork responds.
@@ -1025,7 +1124,7 @@ fn create_branch(token: &str, login: &str, branch: &str, sha: &str) -> Result<()
     if status == 201 || status == 422 {
         return Ok(());
     }
-    Err(api_error(status, &body))
+    Err(write_denied_error(status, &body, login))
 }
 
 /// Create `path` on `branch`. Returns `Ok(true)` when the file was written,
@@ -1053,7 +1152,7 @@ fn put_file(
         return Ok(false);
     }
     if !(200..300).contains(&status) {
-        return Err(api_error(status, &body));
+        return Err(write_denied_error(status, &body, login));
     }
     Ok(true)
 }
@@ -1138,6 +1237,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn api_times_out_when_the_server_never_responds() {
+        // A server that accepts the connection and then says nothing (a
+        // black-holed proxy, a half-open link) must not hang the share flow.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/repos/o/r", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(api("GET", &url, "token", None));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("api() did not return within 10s against a silent server");
+        assert!(result.is_err(), "expected a timeout error, got {result:?}");
+    }
+
+    #[test]
+    fn submission_records_detected_pcie_links() {
+        let mut specs = specs_with_gpu("Tesla V100");
+        specs.gpus.push(crate::hardware::GpuInfo {
+            name: "Tesla V100".to_string(),
+            vram_gb: Some(16.0),
+            backend: crate::hardware::GpuBackend::Cuda,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: vec![PcieLink {
+                index: Some(0),
+                generation: Some(1),
+                width: Some(4),
+                max_generation: Some(3),
+                max_width: Some(16),
+            }],
+        });
+        let payload = serde_json::to_value(build_submission(&[sample_result()], &specs))
+            .expect("valid submission");
+        assert_eq!(payload["hardware"]["pcieLinks"][0]["width"], 4);
+        assert!(crate::benchmarks::hardware_payload_matches(
+            &payload["hardware"],
+            &specs
+        ));
+        let schema: Value = serde_json::from_str(include_str!("../data/community/schema.json"))
+            .expect("valid schema");
+        let validator = jsonschema::validator_for(&schema).expect("valid validator");
+        assert!(validator.is_valid(&payload));
+
+        let mut decimal = payload.clone();
+        decimal["hardware"]["pcieLinks"][0]["width"] = json!(4.0);
+        assert!(validator.is_valid(&decimal));
+        assert!(crate::benchmarks::hardware_payload_matches(
+            &decimal["hardware"],
+            &specs
+        ));
+        decimal["hardware"]["pcieLinks"][0]["width"] = json!(256);
+        assert!(!validator.is_valid(&decimal));
+    }
+
+    #[test]
     fn submission_declares_a_4gb_card_as_4gb() {
         // End-to-end on the payload, not just the helper: a 4 GB card used to
         // be published as an 8 GB part. Guards the whole build_submission path.
@@ -1219,6 +1383,7 @@ mod tests {
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -1244,6 +1409,24 @@ mod tests {
                 max_tps: 133.7,
                 avg_total_ms: 812.5,
                 avg_output_tokens: 104.0,
+            },
+        }
+    }
+
+    fn sample_ferrum_result() -> BenchResult {
+        use crate::bench::BenchSummary;
+        BenchResult {
+            model: "ferrum".to_string(),
+            provider: "ferrum".to_string(),
+            runs: vec![],
+            summary: BenchSummary {
+                num_runs: 3,
+                avg_ttft_ms: None,
+                avg_tps: 96.7,
+                min_tps: 94.0,
+                max_tps: 99.0,
+                avg_total_ms: 3100.0,
+                avg_output_tokens: 300.0,
             },
         }
     }
@@ -1327,7 +1510,7 @@ mod tests {
         unsafe { std::env::set_var("LLMFIT_BENCH_STORE", &dir) };
 
         let specs = specs_with_gpu("NVIDIA GeForce RTX 4090");
-        let path = store_local(&[sample_result()], &specs).unwrap();
+        let path = store_local(&[sample_result(), sample_ferrum_result()], &specs).unwrap();
         assert!(path.starts_with(dir.join("pending")));
 
         let pending = pending_benchmarks();
@@ -1335,9 +1518,31 @@ mod tests {
         assert_eq!(pending[0].payload["schemaVersion"], 1);
         assert_eq!(
             pending[0].result_lines(),
-            vec!["llama3.1:8b via ollama — 128.4 tok/s".to_string()]
+            vec![
+                "llama3.1:8b via ollama — 128.4 tok/s".to_string(),
+                "ferrum via ferrum — 96.7 tok/s".to_string(),
+            ]
         );
+        assert_eq!(pending[0].payload["results"][1]["provider"], "ferrum");
         assert!(shared_benchmarks().is_empty());
+
+        // #819: a payload written by an older binary can still carry an
+        // absolute GGUF path in `model`. The store scrubs it at load time, so
+        // the listing, the dry-run preview and the upload all see the file
+        // name.
+        let legacy = dir.join("pending").join("1700000000-legacy00.json");
+        std::fs::write(
+            &legacy,
+            r#"{"schemaVersion":1,"results":[{"model":"/home/user/gguf/phi-4-Q4_K_M.gguf","provider":"llamacpp","avgTps":10.0}]}"#,
+        )
+        .unwrap();
+        let with_legacy = pending_benchmarks();
+        assert_eq!(with_legacy.len(), 2);
+        assert_eq!(
+            with_legacy[0].payload["results"][0]["model"],
+            "phi-4-Q4_K_M.gguf"
+        );
+        std::fs::remove_file(&legacy).unwrap();
 
         // The local index resolves the stored run for the matching catalog
         // model (ollama tag "llama3.1:8b" ↔ HF-style name) and outranks
@@ -1348,6 +1553,48 @@ mod tests {
         assert_eq!(m.sample_count, 1);
         assert_eq!(m.source, crate::benchmarks::MeasuredSource::LocalBench);
         assert!(idx.lookup("test/qwen2.5-7b").is_none());
+
+        // Old local runs can calibrate after PCIe detection becomes available.
+        let mut upgraded = specs.clone();
+        upgraded.gpus.push(crate::hardware::GpuInfo {
+            name: "NVIDIA GeForce RTX 4090".to_string(),
+            vram_gb: Some(24.0),
+            backend: crate::hardware::GpuBackend::Cuda,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: vec![PcieLink {
+                index: Some(0),
+                generation: Some(1),
+                width: Some(16),
+                max_generation: Some(4),
+                max_width: Some(16),
+            }],
+        });
+        assert_eq!(pending_benchmarks().len(), 1);
+        assert!(pending[0].matches_hardware(&upgraded));
+        assert_eq!(
+            pending[0].match_grade(&upgraded),
+            Some(crate::benchmarks::HardwareMatch::Legacy)
+        );
+        assert_eq!(
+            LocalBenchIndex::load(&upgraded)
+                .and_then(|index| index.lookup("test/llama-3.1-8b"))
+                .map(|measured| (measured.tok_s, measured.match_grade)),
+            Some((128.44, Some(crate::benchmarks::HardwareMatch::Legacy)))
+        );
+        let mut with_links = pending[0].clone();
+        with_links.payload["hardware"]["pcieLinks"] = serde_json::json!([{"width": 8}]);
+        assert!(!with_links.matches_hardware(&upgraded));
+        assert!(with_links.matches_hardware(&specs));
+        assert_eq!(
+            with_links.match_grade(&specs),
+            Some(crate::benchmarks::HardwareMatch::Legacy)
+        );
+        with_links.payload["hardware"]["pcieLinks"] = serde_json::json!([{"width": null}]);
+        assert!(!with_links.matches_hardware(&upgraded));
+        assert!(!with_links.matches_hardware(&specs));
 
         // Runs recorded on different hardware never leak into the index.
         let other_gpu = specs_with_gpu("NVIDIA GeForce RTX 3060");
@@ -1369,6 +1616,32 @@ mod tests {
 
         unsafe { std::env::remove_var("LLMFIT_BENCH_STORE") };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_index_prefers_exact_pcie_for_the_same_model() {
+        use crate::benchmarks::HardwareMatch;
+
+        let index = LocalBenchIndex {
+            entries: vec![
+                ("llama3.1:8b".to_string(), 100.0, HardwareMatch::Legacy),
+                ("llama3.1:8b".to_string(), 40.0, HardwareMatch::ExactPcie),
+                ("llama3.1:8b".to_string(), 30.0, HardwareMatch::ExactPcie),
+            ],
+        };
+        let exact = index.lookup("test/llama-3.1-8b").expect("exact run");
+        assert_eq!(exact.tok_s, 40.0);
+        assert_eq!(exact.sample_count, 2);
+        assert_eq!(exact.match_grade, Some(HardwareMatch::ExactPcie));
+        assert_eq!(exact.hardware_label, "this machine");
+
+        let legacy = LocalBenchIndex {
+            entries: vec![("llama3.1:8b".to_string(), 100.0, HardwareMatch::Legacy)],
+        }
+        .lookup("test/llama-3.1-8b")
+        .expect("legacy run");
+        assert_eq!(legacy.match_grade, Some(HardwareMatch::Legacy));
+        assert_eq!(legacy.hardware_label, "this machine");
     }
 
     #[test]
@@ -1411,9 +1684,14 @@ mod tests {
                 avg_output_tokens: 100.0,
             },
         };
+        let lmstudio_result = BenchResult {
+            provider: "lmstudio".to_string(),
+            ..llamacpp_result.clone()
+        };
+        let ferrum_result = sample_ferrum_result();
 
         let submission = build_submission(
-            &[result, llamacpp_result],
+            &[result, llamacpp_result, ferrum_result, lmstudio_result],
             &specs_with_gpu("NVIDIA GeForce RTX 4090"),
         );
         let value = serde_json::to_value(&submission).unwrap();
@@ -1440,5 +1718,126 @@ mod tests {
         assert_eq!(value["hardware"]["hwClass"], "DISCRETE_GPU");
         assert_eq!(value["hardware"]["memTierGb"], 24);
         assert_eq!(value["results"][0]["avgTps"], 128.44);
+        assert_eq!(value["results"][2]["provider"], "ferrum");
+        assert_eq!(value["results"][3]["provider"], "lmstudio");
+    }
+
+    #[test]
+    fn strip_gguf_path_keeps_only_the_file_name_for_gguf_paths() {
+        assert_eq!(
+            strip_gguf_path("/home/user/gguf/SmolLM2-135M-Instruct-Q4_K_M.gguf"),
+            "SmolLM2-135M-Instruct-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            strip_gguf_path(r"C:\models\phi-4-Q4_K_M.GGUF"),
+            "phi-4-Q4_K_M.GGUF"
+        );
+    }
+
+    #[test]
+    fn strip_gguf_path_leaves_non_path_ids_untouched() {
+        // Ollama tag.
+        assert_eq!(strip_gguf_path("llama3.1:8b"), "llama3.1:8b");
+        // HF-style id from vLLM or MLX: contains a slash but is not a file.
+        assert_eq!(
+            strip_gguf_path("meta-llama/Llama-3.1-8B-Instruct"),
+            "meta-llama/Llama-3.1-8B-Instruct"
+        );
+        // GGUF repo id: ends in "GGUF" but not ".gguf".
+        assert_eq!(
+            strip_gguf_path("unsloth/Qwen3-4B-GGUF"),
+            "unsloth/Qwen3-4B-GGUF"
+        );
+        // Already a bare file name.
+        assert_eq!(strip_gguf_path("model.gguf"), "model.gguf");
+        // Hub-style reference: separators and a .gguf suffix, but relative,
+        // so the org and repo context must survive.
+        assert_eq!(
+            strip_gguf_path(
+                "hf.co/bartowski/SmolLM2-135M-Instruct-GGUF/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+            ),
+            "hf.co/bartowski/SmolLM2-135M-Instruct-GGUF/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+        );
+        // Relative filesystem path: nothing machine-specific to hide.
+        assert_eq!(strip_gguf_path("models/foo.gguf"), "models/foo.gguf");
+    }
+
+    #[test]
+    fn sanitize_stored_payload_scrubs_absolute_model_paths() {
+        let mut payload = json!({
+            "results": [
+                { "model": "/home/alice/models/phi-4-Q4_K_M.gguf" },
+                { "model": "llama3.1:8b" }
+            ]
+        });
+        sanitize_stored_payload(&mut payload);
+        assert_eq!(payload["results"][0]["model"], "phi-4-Q4_K_M.gguf");
+        assert_eq!(payload["results"][1]["model"], "llama3.1:8b");
+    }
+
+    #[test]
+    fn sanitize_stored_payload_ignores_non_object_payloads() {
+        // read_store treats every pending file as untrusted: a hand-edited
+        // file whose top level is not a JSON object must not panic the scrub.
+        for mut payload in [json!("not an object"), json!([1, 2, 3]), Value::Null] {
+            let before = payload.clone();
+            sanitize_stored_payload(&mut payload);
+            assert_eq!(payload, before);
+        }
+    }
+
+    #[test]
+    fn sanitize_stored_payload_leaves_objects_without_results_untouched() {
+        // Indexing through IndexMut would insert a null `results` key here.
+        let mut payload = json!({ "hardware": { "gpuModel": "RTX 2080" } });
+        sanitize_stored_payload(&mut payload);
+        assert_eq!(payload, json!({ "hardware": { "gpuModel": "RTX 2080" } }));
+    }
+
+    // #819: llama-server reports its `-m` argument, an absolute GGUF path, as
+    // the model id. The stored payload must carry the bare file name, asserted
+    // on the serialised JSON so the whole `build_submission` path is covered,
+    // not just the helper.
+    #[test]
+    fn submission_model_strips_gguf_path_end_to_end() {
+        let mut result = sample_result();
+        result.model = "/home/user/gguf/SmolLM2-135M-Instruct-Q4_K_M.gguf".to_string();
+        result.provider = "llamacpp".to_string();
+        let payload =
+            serde_json::to_value(build_submission(&[result], &specs_with_gpu("GTX 1050 Ti")))
+                .unwrap();
+        assert_eq!(
+            payload["results"][0]["model"],
+            "SmolLM2-135M-Instruct-Q4_K_M.gguf"
+        );
+    }
+
+    // #862: `--share` printed a bare "GitHub API returned 404: Not Found" when
+    // the token could read the fork but not write to it, which reads as a
+    // missing fork rather than a scope problem.
+    #[test]
+    fn write_denied_error_explains_a_404_on_the_users_own_fork() {
+        let body = json!({ "message": "Not Found" });
+        let msg = write_denied_error(404, &body, "datawookie");
+        assert!(msg.contains("GitHub API returned 404: Not Found"));
+        assert!(msg.contains("datawookie/llmfit"));
+        assert!(msg.contains("GITHUB_TOKEN"));
+    }
+
+    #[test]
+    fn write_denied_error_explains_a_403_too() {
+        // Fine-grained tokens answer 403 for the same underlying cause.
+        let body = json!({ "message": "Resource not accessible by personal access token" });
+        assert!(write_denied_error(403, &body, "datawookie").contains("cannot write to"));
+    }
+
+    #[test]
+    fn write_denied_error_leaves_other_failures_alone() {
+        // A 422 or a 500 is not about scope; the hint would only mislead.
+        let body = json!({ "message": "Validation Failed" });
+        assert_eq!(
+            write_denied_error(422, &body, "datawookie"),
+            "GitHub API returned 422: Validation Failed"
+        );
     }
 }

@@ -9,10 +9,10 @@
 //! previously fetched models without needing to rebuild the binary.
 
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::models::{Capability, LlmModel, ModelFormat};
+use crate::models::{Capability, CatalogModel, LlmModel, ModelFormat};
 
 const HF_API: &str = "https://huggingface.co/api/models";
 
@@ -28,6 +28,27 @@ const ACCEPTED_PIPELINES: &[&str] = &[
 ];
 const PRIMARY_UPDATE_PIPELINE: &str = "text-generation";
 
+/// Properties requested from the Hub's model-list endpoint.
+///
+/// `expand[]` switches that endpoint into projection mode: the response then
+/// carries `id`, `_id`, the sort key, and *only* the properties named here.
+/// Everything else is omitted rather than empty, so this list has to name
+/// every field `HfApiModel` reads or those fields silently deserialize as
+/// absent. Requesting `gguf` alone dropped `pipeline_tag` and `tags`, which
+/// made `is_accepted_pipeline()` reject every entry and cache nothing.
+///
+/// `license` is deliberately absent: it is not an expandable property (the
+/// API rejects it), and `catalog_model_from_hf()` already recovers it from the
+/// `license:` prefix in `tags`.
+const HF_LIST_EXPAND: &[&str] = &[
+    "pipeline_tag",
+    "tags",
+    "author",
+    "createdAt",
+    "safetensors",
+    "gguf",
+];
+
 fn pipeline_query_limit(limit: usize, pipeline: &str) -> usize {
     if pipeline == PRIMARY_UPDATE_PIPELINE {
         limit
@@ -39,9 +60,9 @@ fn pipeline_query_limit(limit: usize, pipeline: &str) -> usize {
 // ── Cache helpers ─────────────────────────────────────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct CacheEnvelope {
+struct CacheEnvelope<T> {
     version: u32,
-    models: Vec<LlmModel>,
+    models: T,
 }
 
 /// Returns the llmfit data directory.
@@ -60,6 +81,13 @@ pub fn cache_file() -> Option<PathBuf> {
 /// Returns an empty vec if the cache is missing, corrupt, or was written by
 /// a different schema version (triggering a silent re-fetch on next update).
 pub fn load_cache() -> Vec<LlmModel> {
+    load_catalog_cache()
+        .into_iter()
+        .map(|entry| entry.model)
+        .collect()
+}
+
+pub(crate) fn load_catalog_cache() -> Vec<CatalogModel> {
     let path = match cache_file() {
         Some(p) if p.exists() => p,
         _ => return vec![],
@@ -67,7 +95,7 @@ pub fn load_cache() -> Vec<LlmModel> {
     let Ok(content) = std::fs::read_to_string(&path) else {
         return vec![];
     };
-    match serde_json::from_str::<CacheEnvelope>(&content) {
+    match serde_json::from_str::<CacheEnvelope<Vec<CatalogModel>>>(&content) {
         Ok(env) if env.version == CACHE_VERSION => env.models,
         // Version mismatch or old unversioned format — discard stale cache.
         _ => vec![],
@@ -75,14 +103,30 @@ pub fn load_cache() -> Vec<LlmModel> {
 }
 
 /// Persist a model list to the cache file, creating the directory if needed.
+/// Retains recorded pipeline tags for models with the same exact name.
 pub fn save_cache(models: &[LlmModel]) -> Result<(), String> {
+    let tags: HashMap<_, _> = load_catalog_cache()
+        .into_iter()
+        .filter_map(|entry| Some((entry.model.name, entry.pipeline_tag?)))
+        .collect();
+    let entries: Vec<_> = models
+        .iter()
+        .map(|model| CatalogModel {
+            pipeline_tag: tags.get(&model.name).cloned(),
+            model: model.clone(),
+        })
+        .collect();
+    write_cache(&entries)
+}
+
+fn write_cache(models: &[CatalogModel]) -> Result<(), String> {
     let path = cache_file().ok_or_else(|| "Cannot determine cache directory".to_string())?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
     }
     let envelope = CacheEnvelope {
         version: CACHE_VERSION,
-        models: models.to_vec(),
+        models,
     };
     let json =
         serde_json::to_string_pretty(&envelope).map_err(|e| format!("Serialize error: {e}"))?;
@@ -417,6 +461,25 @@ struct HfConfig {
     n_routed_experts: Option<u32>,
     #[serde(default)]
     num_local_experts: Option<u32>,
+    // Untyped: some configs give one count per modality (`[64, 64]`).
+    #[serde(default)]
+    num_experts: Option<serde_json::Value>,
+    #[serde(default)]
+    moe_num_experts: Option<serde_json::Value>,
+    #[serde(default)]
+    num_experts_per_tok: Option<serde_json::Value>,
+    #[serde(default)]
+    num_experts_per_token: Option<serde_json::Value>,
+    #[serde(default)]
+    top_k_experts: Option<serde_json::Value>,
+    #[serde(default)]
+    moe_top_k: Option<serde_json::Value>,
+    // Context window. `rope_scaling` stays untyped because its shape varies
+    // by rope type and a mismatch must not fail the whole config parse.
+    #[serde(default)]
+    max_position_embeddings: Option<u64>,
+    #[serde(default)]
+    rope_scaling: Option<serde_json::Value>,
     // Nested config (Qwen3.5 vision+text models store LLM params under text_config)
     #[serde(default)]
     text_config: Option<Box<HfConfig>>,
@@ -446,6 +509,108 @@ fn fetch_hf_config(repo_id: &str, token: Option<&str>) -> Option<HfConfig> {
     resp.into_body().read_json::<HfConfig>().ok()
 }
 
+/// Resolve the context window from a config, checking the top level and then
+/// `text_config`. Mirrors `infer_context_length()` in
+/// `scripts/scrape_hf_models.py`: when `rope_scaling` names
+/// `original_max_position_embeddings`, `max_position_embeddings` is already
+/// the scaled window; otherwise a `factor` scales the stated window. `llama3`
+/// scaling never changes it: the stated window is the trained context.
+fn resolve_context_length(cfg: &HfConfig) -> Option<u32> {
+    let sources = [Some(cfg), cfg.text_config.as_deref()];
+    for src in sources.into_iter().flatten() {
+        let Some(stated) = src.max_position_embeddings.filter(|v| *v > 0) else {
+            continue;
+        };
+        let rope = src.rope_scaling.as_ref();
+        let factor = rope
+            .and_then(|r| r.get("factor"))
+            .and_then(|f| f.as_f64())
+            .filter(|f| *f > 1.0);
+        let original = rope
+            .and_then(|r| r.get("original_max_position_embeddings"))
+            .and_then(|o| o.as_u64())
+            .filter(|o| *o > 0);
+        let llama3 = rope
+            .and_then(|r| r.get("rope_type").or_else(|| r.get("type")))
+            .and_then(|t| t.as_str())
+            == Some("llama3");
+        let effective = match (factor, original) {
+            _ if llama3 => stated,
+            (Some(f), Some(o)) => stated.max((o as f64 * f) as u64),
+            (Some(f), None) => (stated as f64 * f) as u64,
+            _ => stated,
+        };
+        return Some(u32::try_from(effective).unwrap_or(u32::MAX));
+    }
+    None
+}
+
+/// A positive count, or the first entry of a per-modality list of counts.
+fn positive_count(value: Option<&serde_json::Value>) -> Option<u32> {
+    let value = value?;
+    let value = value.as_array().map_or(Some(value), |list| list.first())?;
+    value
+        .as_u64()
+        .filter(|n| *n > 0)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+impl HfConfig {
+    fn expert_count(&self) -> Option<u32> {
+        self.num_local_experts
+            .filter(|n| *n > 0)
+            .or_else(|| positive_count(self.num_experts.as_ref()))
+            .or(self.n_routed_experts.filter(|n| *n > 0))
+            .or_else(|| positive_count(self.moe_num_experts.as_ref()))
+    }
+
+    fn active_expert_count(&self) -> Option<u32> {
+        [
+            &self.num_experts_per_tok,
+            &self.num_experts_per_token,
+            &self.top_k_experts,
+            &self.moe_top_k,
+        ]
+        .into_iter()
+        .find_map(|v| positive_count(v.as_ref()))
+    }
+}
+
+/// MoE fields for a model, from config.json's expert counts (top level, then
+/// `text_config`), falling back to what the name says when the config does
+/// not declare them. Same detection and active-parameter estimate as
+/// `scripts/scrape_hf_models.py`, which reads the config first too.
+///
+/// The config wins even when the name already marks the model as MoE: a name
+/// like `Llama-4-Scout-17B-16E` gives the expert count but not how many
+/// experts run per token (one for Llama 4, not the name rule's two).
+fn moe_from_config(
+    from_name: (bool, Option<u32>, Option<u32>, Option<u64>),
+    cfg: Option<&HfConfig>,
+    total_params: Option<u64>,
+) -> (bool, Option<u32>, Option<u32>, Option<u64>) {
+    let Some(cfg) = cfg else {
+        return from_name;
+    };
+    let sources = [Some(cfg), cfg.text_config.as_deref()];
+    let experts = sources.iter().flatten().find_map(|c| c.expert_count());
+    let active = sources
+        .iter()
+        .flatten()
+        .find_map(|c| c.active_expert_count());
+    let (Some(experts), Some(active)) = (experts, active) else {
+        return from_name;
+    };
+    // Expert MLPs are taken as ~95% of the weights.
+    let active_params = total_params
+        .map(|total| {
+            let shared = total / 20;
+            shared + (total - shared) / u64::from(experts) * u64::from(active)
+        })
+        .or(from_name.3);
+    (true, Some(experts), Some(active), active_params)
+}
+
 /// Resolve a `head_dim` value from a config. Prefers the explicit field,
 /// otherwise computes `hidden_size / num_attention_heads` when both are
 /// available.
@@ -463,16 +628,24 @@ fn resolve_head_dim(cfg: &HfConfig) -> Option<u32> {
 
 // ── HF API fetching ───────────────────────────────────────────────────────────
 
+/// Build the Hub model-list URL for one pipeline, requesting every property
+/// in `HF_LIST_EXPAND`.
+fn hf_list_url(pipeline: &str, sort: &str, limit: usize) -> String {
+    let mut url = format!("{HF_API}?pipeline_tag={pipeline}&sort={sort}&limit={limit}");
+    for field in HF_LIST_EXPAND {
+        url.push_str("&expand[]=");
+        url.push_str(field);
+    }
+    url
+}
+
 fn hf_get_list_for_pipeline(
     pipeline: &str,
     sort: &str,
     limit: usize,
     token: Option<&str>,
 ) -> Result<Vec<HfApiModel>, String> {
-    let url = format!(
-        "{}?pipeline_tag={}&sort={}&limit={}&expand[]=gguf",
-        HF_API, pipeline, sort, limit
-    );
+    let url = hf_list_url(pipeline, sort, limit);
     let resp = if let Some(t) = token {
         ureq::get(&url)
             .header("Authorization", &format!("Bearer {}", t))
@@ -507,23 +680,31 @@ fn hf_get_list_for_pipeline(
     }
 }
 
-/// Convert a raw HF API entry into an `LlmModel`.
-/// Returns `None` for models that cannot be characterised as text-generation.
+/// True when a list entry can be characterised as one of the model kinds
+/// llmfit catalogues.
 ///
-/// When `token` is provided, also fetches `config.json` to populate the
-/// architecture metadata used by the precise KV cache formula
-/// (`num_hidden_layers`, `num_attention_heads`, `num_key_value_heads`,
-/// `head_dim`). The fetch is best-effort and silently degrades to `None`.
-fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
-    let is_tg = hf
-        .pipeline_tag
+/// Both fields come straight from the list response, so an entry fetched
+/// without `pipeline_tag` and `tags` is always rejected here — see
+/// `HF_LIST_EXPAND`.
+fn is_accepted_pipeline(hf: &HfApiModel) -> bool {
+    hf.pipeline_tag
         .as_deref()
         .is_some_and(|p| ACCEPTED_PIPELINES.contains(&p))
         || hf
             .tags
             .iter()
-            .any(|t| ACCEPTED_PIPELINES.contains(&t.as_str()));
-    if !is_tg {
+            .any(|t| ACCEPTED_PIPELINES.contains(&t.as_str()))
+}
+
+/// Convert a raw HF API entry into a `CatalogModel`.
+/// Returns `None` for models outside the accepted pipelines.
+///
+/// Also fetches `config.json` to populate the architecture metadata used by
+/// the precise KV cache formula (`num_hidden_layers`, `num_attention_heads`,
+/// `num_key_value_heads`, `head_dim`). The fetch is best-effort and silently
+/// degrades to `None`.
+fn catalog_model_from_hf(hf: HfApiModel, token: Option<&str>) -> Option<CatalogModel> {
+    if !is_accepted_pipeline(&hf) {
         return None;
     }
 
@@ -570,12 +751,6 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
     let capabilities = infer_capabilities(hf.pipeline_tag.as_deref(), &use_case);
     let languages = infer_languages(&hf.tags);
     let is_tts = capabilities.contains(&Capability::Tts);
-    // Prefer GGUF-reported context length (authoritative), fall back to heuristic.
-    let context_length = hf
-        .gguf
-        .as_ref()
-        .and_then(|g| g.context_length)
-        .unwrap_or_else(|| infer_context_length(&hf.id, params_raw));
     let (min_ram, rec_ram, min_vram) = estimate_ram(raw, is_moe, active_params);
 
     let provider = hf
@@ -601,6 +776,14 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
     // the fetch returns None on failure and the precise KV formula falls
     // back to the linear approximation in that case.
     let cfg = fetch_hf_config(&hf.id, token);
+    // Prefer GGUF-reported context length (authoritative), then the window
+    // config.json declares, and only then the name-based heuristic.
+    let context_length = hf
+        .gguf
+        .as_ref()
+        .and_then(|g| g.context_length)
+        .or_else(|| cfg.as_ref().and_then(resolve_context_length))
+        .unwrap_or_else(|| infer_context_length(&hf.id, params_raw));
     let (
         num_hidden_layers,
         num_attention_heads,
@@ -649,8 +832,13 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
     };
 
     let architecture = cfg.as_ref().and_then(|c| c.model_type.clone());
+    let (is_moe, num_experts, active_experts, active_params) = moe_from_config(
+        (is_moe, num_experts, active_experts, active_params),
+        cfg.as_ref(),
+        params_raw,
+    );
 
-    Some(LlmModel {
+    let model = LlmModel {
         name: hf.id.clone(),
         provider,
         parameter_count: param_str,
@@ -680,13 +868,19 @@ fn map_to_llm_model(hf: HfApiModel, token: Option<&str>) -> Option<LlmModel> {
         num_key_value_heads,
         num_hidden_layers,
         head_dim,
-        attention_layout: crate::models::infer_attention_layout_from_name(&hf.id),
+        // Resolve name-based layout heuristics at use time so architecture and
+        // attention-head metadata can reject contradictory zero-KV matches.
+        attention_layout: None,
         license,
         hidden_size,
         moe_intermediate_size,
         vocab_size,
         shared_expert_intermediate_size,
         architecture,
+    };
+    Some(CatalogModel {
+        model,
+        pipeline_tag: hf.pipeline_tag,
     })
 }
 
@@ -736,11 +930,8 @@ pub fn update_model_cache(
         .collect();
 
     // Load the existing cache so we can append to it.
-    let mut cached = load_cache();
-    let already_cached: HashSet<String> = cached
-        .iter()
-        .map(|m| crate::models::canonical_slug(&m.name))
-        .collect();
+    let mut cached = load_catalog_cache();
+    let already_cached: HashSet<String> = cached.iter().map(CatalogModel::canonical_slug).collect();
 
     let token = opts.token.as_deref();
     let mut all_hf: Vec<HfApiModel> = Vec::new();
@@ -812,7 +1003,7 @@ pub fn update_model_cache(
         if embedded_names.contains(&id_slug) || already_cached.contains(&id_slug) {
             continue;
         }
-        if let Some(model) = map_to_llm_model(hf, token) {
+        if let Some(model) = catalog_model_from_hf(hf, token) {
             cached.push(model);
             new_count += 1;
         }
@@ -823,7 +1014,7 @@ pub fn update_model_cache(
         "Saving {} cached models ({} new)...",
         total, new_count
     ));
-    save_cache(&cached)?;
+    write_cache(&cached)?;
 
     Ok((new_count, total))
 }
@@ -831,6 +1022,81 @@ pub fn update_model_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn public_cache_round_trip_preserves_pipeline_tags() {
+        const CHILD_DIR: &str = "LLMFIT_TEST_CACHE_ROUND_TRIP_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            assert_eq!(cache_dir().unwrap(), PathBuf::from(dir).join("llmfit"));
+            let mut models = load_cache();
+            assert_eq!(models.len(), 1);
+            let mut other = models[0].clone();
+            other.name = "another-publisher/fixture-model".into();
+            other.use_case = "Testing".into();
+            models.push(other);
+            save_cache(&models).unwrap();
+            let db = crate::ModelDatabase::new();
+            assert_eq!(
+                db.pipeline_tag("fixture/fixture-model"),
+                Some("translation")
+            );
+            assert_eq!(db.pipeline_tag("another-publisher/fixture-model"), None);
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("llmfit-cache-round-trip-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cache = dir.join("llmfit");
+        std::fs::create_dir(&cache).unwrap();
+        let fixture = serde_json::json!({
+            "version": CACHE_VERSION,
+            "models": [{
+                "name": "fixture/fixture-model", "provider": "fixture", "parameter_count": "1B",
+                "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "quantization": "F16",
+                "context_length": 1024, "use_case": "General purpose", "pipeline_tag": "translation"
+            }]
+        });
+        std::fs::write(cache.join("hf_models_cache.json"), fixture.to_string()).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update::tests::public_cache_round_trip_preserves_pipeline_tags",
+            ])
+            .env(CHILD_DIR, &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env_remove("LLMFIT_CUSTOM_MODELS")
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn pipeline_tag_round_trips_without_invalidating_older_caches() {
+        let legacy = serde_json::json!({
+            "version": CACHE_VERSION,
+            "models": [{
+                "name": "example/model", "provider": "example", "parameter_count": "1B",
+                "min_ram_gb": 1.0, "recommended_ram_gb": 2.0, "quantization": "F16",
+                "context_length": 1024, "use_case": "General purpose"
+            }]
+        });
+        let mut cache: CacheEnvelope<Vec<CatalogModel>> = serde_json::from_value(legacy).unwrap();
+        assert!(cache.models[0].pipeline_tag.is_none());
+        cache.models[0].pipeline_tag = Some("translation".into());
+        let json = serde_json::to_value(cache).unwrap();
+        assert_eq!(json["models"][0]["pipeline_tag"], "translation");
+        let old_reader: CacheEnvelope<Vec<LlmModel>> =
+            serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old_reader.models[0].name, "example/model");
+        let reloaded: CacheEnvelope<Vec<CatalogModel>> = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            reloaded.models[0].pipeline_tag.as_deref(),
+            Some("translation")
+        );
+    }
 
     #[test]
     fn test_parse_param_str_billions() {
@@ -964,6 +1230,159 @@ mod tests {
     }
 
     // ────────────────────────────────────────────────────────────────────
+    // Hub list-query tests — an `expand[]` projection must still carry the
+    // fields the entry mapping reads, or every model is discarded
+    // ────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_hf_list_url_requests_every_expanded_field() {
+        let url = hf_list_url("text-generation", "trendingScore", 100);
+        assert!(
+            url.starts_with(HF_API),
+            "unexpected endpoint in list query: {url}"
+        );
+        assert!(url.contains("?pipeline_tag=text-generation"), "{url}");
+        assert!(url.contains("&sort=trendingScore"), "{url}");
+        assert!(url.contains("&limit=100"), "{url}");
+        for field in HF_LIST_EXPAND {
+            assert!(
+                url.contains(&format!("&expand[]={field}")),
+                "list query must request `{field}`: expand[] omits every property it does not name"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hf_list_url_requests_the_classification_fields() {
+        // These two are what is_accepted_pipeline() reads. Dropping either
+        // sends every fetched model down the `return None` path.
+        assert!(HF_LIST_EXPAND.contains(&"pipeline_tag"));
+        assert!(HF_LIST_EXPAND.contains(&"tags"));
+    }
+
+    #[test]
+    fn test_expand_projection_without_pipeline_fields_is_rejected() {
+        // Exactly what the Hub returns for `expand[]=gguf` on its own: id,
+        // _id and the sort key, with no pipeline_tag and no tags.
+        let json = r#"[{"_id":"1","id":"meta-llama/Llama-3.1-8B-Instruct","trendingScore":42}]"#;
+        let list: Vec<HfApiModel> = serde_json::from_str(json).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].pipeline_tag.is_none());
+        assert!(list[0].tags.is_empty());
+        assert!(
+            !is_accepted_pipeline(&list[0]),
+            "an entry with neither pipeline_tag nor tags classifies as non-text-generation, \
+             which is how `llmfit update` fetched 237 models and cached 0 of them"
+        );
+    }
+
+    #[test]
+    fn test_full_list_entry_is_accepted_and_keeps_its_metadata() {
+        let json = r#"[{
+            "_id": "1",
+            "id": "meta-llama/Llama-3.1-8B-Instruct",
+            "author": "meta-llama",
+            "pipeline_tag": "text-generation",
+            "tags": ["transformers", "safetensors", "text-generation", "license:llama3.1"],
+            "createdAt": "2026-07-18T16:00:00.000Z",
+            "safetensors": {"total": 8030261248}
+        }]"#;
+        let list: Vec<HfApiModel> = serde_json::from_str(json).unwrap();
+        assert!(is_accepted_pipeline(&list[0]));
+        assert_eq!(list[0].author.as_deref(), Some("meta-llama"));
+        assert_eq!(
+            list[0].created_at.as_deref(),
+            Some("2026-07-18T16:00:00.000Z")
+        );
+        assert_eq!(
+            list[0].safetensors.as_ref().and_then(|s| s.total),
+            Some(8_030_261_248)
+        );
+    }
+
+    #[test]
+    fn test_entry_tagged_without_a_pipeline_tag_is_accepted() {
+        // Some repos carry no pipeline_tag but do tag the pipeline; that
+        // fallback only works while `tags` is actually requested.
+        let json = r#"[{"_id":"1","id":"a/b","tags":["gguf","text-generation"]}]"#;
+        let list: Vec<HfApiModel> = serde_json::from_str(json).unwrap();
+        assert!(list[0].pipeline_tag.is_none());
+        assert!(is_accepted_pipeline(&list[0]));
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // Context window from config.json — the declared window beats the
+    // name-based guess
+    // ────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_context_length_reads_max_position_embeddings() {
+        // openbmb/MiniCPM5-2B: no context keyword in the name, so the
+        // heuristic said 4096 for a 131072-token model.
+        let cfg: HfConfig = serde_json::from_str(r#"{"max_position_embeddings": 131072}"#).unwrap();
+        assert_eq!(resolve_context_length(&cfg), Some(131_072));
+    }
+
+    #[test]
+    fn test_context_length_falls_through_to_text_config() {
+        let cfg: HfConfig = serde_json::from_str(
+            r#"{"model_type":"qwen3_5","text_config":{"max_position_embeddings":262144}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_context_length(&cfg), Some(262_144));
+    }
+
+    #[test]
+    fn test_context_length_does_not_scale_yarn_twice() {
+        // DeepSeek-V4: 65536 * 16 is already the stated 1048576.
+        let cfg: HfConfig = serde_json::from_str(
+            r#"{"max_position_embeddings":1048576,
+                "rope_scaling":{"type":"yarn","factor":16,
+                                "original_max_position_embeddings":65536}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_context_length(&cfg), Some(1_048_576));
+    }
+
+    #[test]
+    fn test_context_length_keeps_the_llama3_window() {
+        // Llama-3.2: 128K context, not 32 * 8192.
+        let cfg: HfConfig = serde_json::from_str(
+            r#"{"max_position_embeddings":131072,
+                "rope_scaling":{"rope_type":"llama3","factor":32.0,
+                                "original_max_position_embeddings":8192}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_context_length(&cfg), Some(131_072));
+    }
+
+    #[test]
+    fn test_context_length_scales_a_pre_scaling_window() {
+        let cfg: HfConfig = serde_json::from_str(
+            r#"{"max_position_embeddings":4096,"rope_scaling":{"type":"linear","factor":4.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_context_length(&cfg), Some(16_384));
+    }
+
+    #[test]
+    fn test_context_length_tolerates_odd_rope_scaling_shapes() {
+        // longrope carries factor lists and no scalar `factor`; null is common.
+        let cfg: HfConfig = serde_json::from_str(
+            r#"{"max_position_embeddings":131072,
+                "rope_scaling":{"type":"longrope","long_factor":[1.0,1.2],"short_factor":[1.0]}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_context_length(&cfg), Some(131_072));
+        let cfg: HfConfig =
+            serde_json::from_str(r#"{"max_position_embeddings":8192,"rope_scaling":null}"#)
+                .unwrap();
+        assert_eq!(resolve_context_length(&cfg), Some(8_192));
+        let cfg: HfConfig = serde_json::from_str(r#"{"hidden_size":4096}"#).unwrap();
+        assert_eq!(resolve_context_length(&cfg), None);
+    }
+
+    // ────────────────────────────────────────────────────────────────────
     // HfConfig parsing tests — validates config.json extraction for
     // MoE bandwidth decomposition fields
     // ────────────────────────────────────────────────────────────────────
@@ -1064,5 +1483,82 @@ mod tests {
         assert_eq!(tc.vocab_size, Some(248320));
         assert_eq!(tc.num_hidden_layers, Some(40));
         assert_eq!(tc.num_key_value_heads, Some(2));
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // MoE from config.json: the "12B-A2.5B" naming has no name rule
+    // ────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_moe_from_config_classifies_a_named_dense_model() {
+        // JetBrains/Mellum2.1-12B-A2.5B-Thinking: 12.1B total, 64 experts, 8 active.
+        let cfg: HfConfig = serde_json::from_str(
+            r#"{"model_type":"mellum","num_experts":64,"num_experts_per_tok":8}"#,
+        )
+        .unwrap();
+        let (_, _, moe, ne, ae, ap) =
+            extract_model_params("JetBrains/Mellum2.1-12B-A2.5B-Thinking");
+        let (moe, ne, ae, ap) =
+            moe_from_config((moe, ne, ae, ap), Some(&cfg), Some(12_149_923_072));
+        assert!(moe, "config.json declares 64 experts");
+        assert_eq!(ne, Some(64));
+        assert_eq!(ae, Some(8));
+        let active = ap.expect("active parameters");
+        assert!(
+            (1_500_000_000..3_000_000_000).contains(&active),
+            "active {active}"
+        );
+    }
+
+    #[test]
+    fn test_moe_from_config_overrides_the_name_rule_active_experts() {
+        // Llama 4 Scout: 108.6B total, 16 experts, 1 routed expert per token.
+        // The "17B-16E" name rule assumes 2 active experts of 17B each.
+        let cfg: HfConfig = serde_json::from_str(
+            r#"{"model_type":"llama4","text_config":{"num_local_experts":16,"num_experts_per_tok":1}}"#,
+        )
+        .unwrap();
+        let (_, _, moe, ne, ae, ap) =
+            extract_model_params("meta-llama/Llama-4-Scout-17B-16E-Instruct");
+        assert!(moe);
+        let (moe, ne, ae, ap) =
+            moe_from_config((moe, ne, ae, ap), Some(&cfg), Some(108_641_793_536));
+        assert!(moe);
+        assert_eq!(ne, Some(16));
+        assert_eq!(ae, Some(1));
+        // Same estimate the bundled catalog has for this model's mirrors.
+        assert_eq!(ap, Some(11_882_696_167));
+    }
+
+    #[test]
+    fn test_moe_from_config_keeps_the_name_without_config_experts() {
+        let from_name = extract_model_params("mistralai/Mixtral-8x7B-Instruct-v0.1");
+        let from_name = (from_name.2, from_name.3, from_name.4, from_name.5);
+        let dense: HfConfig = serde_json::from_str(r#"{"model_type":"mixtral"}"#).unwrap();
+        assert_eq!(
+            moe_from_config(from_name, Some(&dense), Some(46_702_792_704)),
+            from_name
+        );
+        assert_eq!(moe_from_config(from_name, None, None), from_name);
+    }
+
+    #[test]
+    fn test_moe_from_config_reads_every_expert_key_and_text_config() {
+        let cases = [
+            r#"{"n_routed_experts":64,"num_experts_per_tok":4}"#,
+            r#"{"num_local_experts":8,"num_experts_per_tok":2}"#,
+            r#"{"moe_num_experts":[64,64],"moe_top_k":8}"#,
+            r#"{"model_type":"qwen3_5_moe","text_config":{"num_experts":256,"num_experts_per_tok":8}}"#,
+        ];
+        for json in cases {
+            let cfg: HfConfig = serde_json::from_str(json).unwrap();
+            let (moe, ..) =
+                moe_from_config((false, None, None, None), Some(&cfg), Some(30_000_000_000));
+            assert!(moe, "{json}");
+        }
+
+        let dense: HfConfig = serde_json::from_str(r#"{"model_type":"qwen3"}"#).unwrap();
+        let fields = moe_from_config((false, None, None, None), Some(&dense), Some(8_000_000_000));
+        assert_eq!(fields, (false, None, None, None));
     }
 }

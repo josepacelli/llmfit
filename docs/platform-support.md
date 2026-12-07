@@ -19,6 +19,7 @@
 | Intel Arc (discrete)   | sysfs (`mem_info_vram_total`) | Exact dedicated VRAM           |
 | Intel Arc (integrated) | `lspci`                       | Shared system memory           |
 | Apple Silicon          | `system_profiler`             | Unified memory (= system RAM)  |
+| Apple Silicon (Asahi)  | DRM driver `asahi` (sysfs)    | Unified memory (= system RAM)  |
 | Ascend                 | `npu-smi`                     | Detected (VRAM may be unknown) |
 
 If autodetection fails or reports incorrect values, use `--memory`, `--ram`, or `--cpu-cores` to override (see [Hardware overrides](cli.md#hardware-overrides)).
@@ -31,7 +32,7 @@ If you still want GPU-style recommendations on a unified-memory phone or tablet,
 
 ```sh
 llmfit --memory=8G fit -n 20
-llmfit recommend --json --memory=8G --limit 10
+llmfit --memory=8G recommend --json --limit 10
 ```
 
 This is a workaround for recommendation/scoring only; it does not provide true Android GPU runtime detection.

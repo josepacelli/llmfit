@@ -31,7 +31,23 @@
         "cpu": { "type": "string" },
         "cpuCores": { "type": "integer", "minimum": 1 },
         "ramGb": { "type": "number", "minimum": 0 },
-        "os": { "type": "string", "enum": ["linux", "macos", "windows"] }
+        "os": { "type": "string", "enum": ["linux", "macos", "windows"] },
+        "pcieLinks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "generation", "width", "max_generation", "max_width"],
+            "properties": {
+              "index": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295 },
+              "generation": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 },
+              "width": { "type": "integer", "minimum": 1, "maximum": 255 },
+              "max_generation": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 },
+              "max_width": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 }
+            }
+          }
+        }
       }
     },
     "results": {
@@ -43,7 +59,7 @@
         "required": ["model", "provider", "numRuns", "avgTps", "minTps", "maxTps", "avgTotalMs", "avgOutputTokens"],
         "properties": {
           "model": { "type": "string", "minLength": 1 },
-          "provider": { "type": "string", "enum": ["ollama", "vllm", "mlx", "llamacpp"] },
+          "provider": { "type": "string", "enum": ["ollama", "vllm", "ferrum", "lmstudio", "mlx", "llamacpp"] },
           "numRuns": { "type": "integer", "minimum": 1 },
           "avgTps": { "type": "number", "minimum": 0, "maximum": 100000 },
           "minTps": { "type": "number", "minimum": 0, "maximum": 100000 },

@@ -37,6 +37,70 @@ pub struct GpuInfo {
     pub backend: GpuBackend,
     pub count: u32, // >1 for same-model multi-GPU (e.g. 2x RTX 4090)
     pub unified_memory: bool,
+    /// VRAM free right now, summed over the `count` cards of this model.
+    /// From `nvidia-smi memory.free` or amdgpu's `mem_info_vram_used`; `None`
+    /// when the backend does not report it (Metal, Intel, Windows, name-based
+    /// fallbacks) or for unified-memory GPUs, whose pool is system RAM.
+    pub free_vram_gb: Option<f64>,
+    /// Per-card free VRAM behind `free_vram_gb`, so a per-card cap can still
+    /// be applied after grouping. Empty when not every card reported it.
+    #[serde(skip)]
+    pub free_vram_per_card_gb: Vec<f64>,
+    /// PCIe link of each of the `count` cards, from `nvidia-smi` or from sysfs
+    /// (AMD, discrete Intel). Empty when it was not detected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pcie_links: Vec<PcieLink>,
+}
+
+/// A GPU's PCIe link: what it negotiated and the most the card supports.
+/// Each field is `None` when the driver does not report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct PcieLink {
+    /// The card's `nvidia-smi` index, for `nvidia-smi -i`; absent for sysfs readings.
+    pub index: Option<u32>,
+    pub generation: Option<u8>,
+    pub width: Option<u8>,
+    pub max_generation: Option<u8>,
+    pub max_width: Option<u8>,
+}
+
+impl PcieLink {
+    /// Fewer lanes than the card supports. The generation is left out:
+    /// GPUs drop it at idle to save power, so it is only a hint.
+    pub fn is_narrowed(&self) -> bool {
+        matches!((self.width, self.max_width), (Some(w), Some(max)) if w < max)
+    }
+}
+
+impl std::fmt::Display for PcieLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let part = |generation: Option<u8>, width: Option<u8>| {
+            let generation = generation.map_or("Gen?".to_string(), |g| format!("Gen{g}"));
+            let width = width.map_or("x?".to_string(), |w| format!("x{w}"));
+            format!("{generation} {width}")
+        };
+        write!(
+            f,
+            "{} (max {})",
+            part(self.generation, self.width),
+            part(self.max_generation, self.max_width)
+        )
+    }
+}
+
+/// One AMD card as read from `/sys/class/drm/cardN/device`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AmdSysfsCard {
+    pub name: String,
+    /// `mem_info_vram_total`, `None` when unreadable.
+    pub vram_gb: Option<f64>,
+    /// `mem_info_vram_total - mem_info_vram_used`, `None` when either is
+    /// unreadable.
+    pub free_vram_gb: Option<f64>,
+    /// PCIe lane widths of the card's slot from sysfs (see
+    /// `SystemSpecs::sysfs_pcie_link`), `None` when either width is missing,
+    /// malformed, zero, or outside the positive `u8` range.
+    pub pcie_link: Option<PcieLink>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -53,9 +117,13 @@ pub struct SystemSpecs {
     pub total_gpu_vram_gb: Option<f64>,
     /// On Apple Silicon (unified memory), how much of the shared pool the GPU
     /// may actually wire — from Metal's `recommendedMaxWorkingSetSize`. macOS
-    /// caps this well below total RAM. `None` on other platforms or when the
-    /// query is unavailable. Distinct from `gpu_vram_gb`, which for unified
-    /// memory reports the *total* pool.
+    /// caps this well below total RAM. Distinct from `gpu_vram_gb`, which for
+    /// unified memory reports the *total* pool.
+    ///
+    /// On discrete GPUs, the VRAM free right now pooled across every card
+    /// (`GpuInfo::free_vram_gb`), the counterpart of `available_ram_gb`.
+    /// `None` when any detected GPU does not report it, and after a hardware
+    /// override, since simulated hardware has nothing resident on it.
     pub gpu_available_gb: Option<f64>,
     pub gpu_name: Option<String>,
     pub gpu_count: u32,
@@ -67,12 +135,49 @@ pub struct SystemSpecs {
     pub cluster_mode: bool,
     /// Number of nodes in the cluster (0 or 1 = single machine).
     pub cluster_node_count: u32,
+    /// Cluster mode: GPUs on each node that has any, in config order.
+    /// CPU-only nodes (such as a Ray head) are left out, since they cannot
+    /// hold a pipeline stage. Empty outside cluster mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cluster_node_gpu_counts: Vec<u32>,
 }
 
 impl SystemSpecs {
+    /// Cluster mode: the fewest GPUs on any GPU node. A tensor-parallel
+    /// group that must stay inside one node can be at most this wide. Nodes
+    /// with different GPU counts use the minimum, a safe underestimate.
+    /// `None` outside cluster mode or when no node reports GPUs.
+    pub fn cluster_min_gpus_per_node(&self) -> Option<u32> {
+        self.cluster_node_gpu_counts
+            .iter()
+            .copied()
+            .filter(|&n| n > 0)
+            .min()
+    }
+
+    /// VRAM a GPU run path should be graded against.
+    ///
+    /// Discrete GPUs grade against what is free right now when it is known,
+    /// matching the CPU paths' use of `available_ram_gb`, and against total
+    /// capacity otherwise. Unified memory keeps the total pool: there
+    /// `gpu_available_gb` is Metal's wiring cap, not a free-memory reading.
+    pub fn gpu_fit_pool_gb(&self) -> f64 {
+        let total = self.total_gpu_vram_gb.or(self.gpu_vram_gb).unwrap_or(0.0);
+        match self.gpu_available_gb {
+            Some(free) if !self.unified_memory => free.min(total),
+            _ => total,
+        }
+    }
+
+    fn detect_cpu_and_memory() -> System {
+        let mut sys = System::new();
+        sys.refresh_memory();
+        sys.refresh_cpu_all();
+        sys
+    }
+
     pub fn detect() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        let sys = Self::detect_cpu_and_memory();
 
         let total_ram_bytes = sys.total_memory();
         let available_ram_bytes = sys.available_memory();
@@ -88,12 +193,13 @@ impl SystemSpecs {
         let total_cpu_cores = sys.cpus().len();
         let cpu_name = Self::detect_cpu_name(&sys);
 
-        // On Windows, a BIOS GPU UMA carveout hides the carved-out portion from
-        // the OS view of RAM (issue #810): a 32 GB Hawk Point machine with an
-        // 8 GB UMA frame buffer reports ~24 GB via sysinfo. Prefer installed
-        // DIMM capacity for AMD APUs when the gap is clearly a carveout rather
-        // than ordinary firmware reservation.
-        let total_ram_gb = Self::windows_apu_total_ram_gb(&cpu_name, total_ram_gb);
+        // A BIOS GPU UMA carveout hides the carved-out portion from the OS
+        // view of RAM: a 32 GB Hawk Point machine with an 8 GB frame buffer
+        // reports ~24 GB (issue #810, Windows) and a 128 GB Strix Halo with
+        // 96 GB given to the GPU reports ~31 GB (issue #964, Linux). Recover
+        // the installed total for AMD APUs so the unified pool is graded
+        // against the memory that is actually there.
+        let total_ram_gb = Self::apu_total_ram_gb(&cpu_name, total_ram_gb);
 
         let gpus = Self::detect_all_gpus(total_ram_gb, &cpu_name);
 
@@ -134,7 +240,7 @@ impl SystemSpecs {
         let gpu_available_gb = if unified_memory {
             detect_gpu_available_gb()
         } else {
-            None
+            pooled_free_vram_gb(&gpus)
         };
 
         SystemSpecs {
@@ -153,6 +259,7 @@ impl SystemSpecs {
             gpus,
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -193,43 +300,15 @@ impl SystemSpecs {
             }
         }
 
-        // AMD unified memory APUs (e.g. Ryzen AI MAX series).
-        // These share the full system RAM between CPU and GPU, like Apple Silicon.
-        // WMI AdapterRAM is a 32-bit field capped at ~4 GB, so we override with
-        // total system RAM for these APUs.
-        //
-        // On Windows, BIOS GPU UMA carveouts cause sysinfo to report only the
-        // CPU-accessible portion (e.g. 32 GB on a 128 GB system where 96 GB is
-        // allocated to the GPU). Query total physical DIMM capacity via
-        // Win32_PhysicalMemory, which reads SMBIOS and is unaffected by the
-        // carveout, so model fit estimates reflect the full memory pool.
-        if is_amd_unified_memory_apu(cpu_name) {
-            let apu_pool_gb = detect_windows_physical_total_ram_gb().unwrap_or(total_ram_gb);
-            let amd_idx = gpus.iter().position(|g| {
-                let lower = g.name.to_lowercase();
-                lower.contains("amd") || lower.contains("radeon")
-            });
-            if let Some(idx) = amd_idx {
-                gpus[idx].unified_memory = true;
-                gpus[idx].vram_gb = Some(apu_pool_gb);
-                // When detection could only produce a generic name (e.g. rocm-smi
-                // reported "N/A"), use the APU model instead — it names the iGPU
-                // (e.g. "AMD Ryzen AI MAX+ 395 w/ Radeon 8060S"), giving a stable
-                // hardware identity for the leaderboard.
-                if is_generic_amd_gpu_name(&gpus[idx].name) {
-                    gpus[idx].name = format!("{cpu_name} (integrated)");
-                }
-            } else {
-                // No AMD GPU found via other methods; create one.
-                gpus.push(GpuInfo {
-                    name: format!("{} (integrated)", cpu_name),
-                    vram_gb: Some(apu_pool_gb),
-                    backend: GpuBackend::Vulkan,
-                    count: 1,
-                    unified_memory: true,
-                });
-            }
-        }
+        // AMD unified memory APUs (e.g. Ryzen AI MAX series) share the full
+        // system RAM between CPU and GPU, like Apple Silicon. Per-card probes
+        // only ever see a slice of that pool (WMI AdapterRAM is a 32-bit
+        // field capped at ~4 GB; rocm-smi and sysfs report the BIOS UMA
+        // carveout), so the whole pool is substituted. `total_ram_gb` already
+        // has the carveout folded back in (see `apu_total_ram_gb`), so a
+        // 128 GB Strix Halo grades against ~128 GB whether the BIOS gives the
+        // GPU 512 MB or 96 GB (issues #810, #964).
+        Self::apply_amd_unified_apu_override(&mut gpus, cpu_name, total_ram_gb);
 
         // NVIDIA Grace / DGX Spark unified memory SoCs (e.g. GB10, GB20).
         // These share the full system RAM between CPU and GPU, like Apple Silicon.
@@ -256,10 +335,9 @@ impl SystemSpecs {
             }
         }
 
-        // Intel macOS machines expose Intel and AMD GPUs through Metal, but
-        // not through Linux ROCm/sysfs or NVIDIA-specific tools. Read
-        // system_profiler so older MacBook Pros report their discrete Radeon.
-        for mac_gpu in Self::detect_macos_metal_gpus() {
+        // Read Metal devices, including Apple Silicon's unified memory,
+        // directly from the structured system_profiler output.
+        for mac_gpu in Self::detect_macos_metal_gpus(total_ram_gb) {
             let dominated = gpus
                 .iter()
                 .any(|existing| Self::is_same_gpu_name(&existing.name, &mac_gpu.name));
@@ -268,8 +346,14 @@ impl SystemSpecs {
             }
         }
 
-        // Apple Silicon (unified memory)
-        if let Some(vram) = Self::detect_apple_gpu(total_ram_gb) {
+        // Keep the text probe as a fallback when JSON did not identify an
+        // Apple GPU. A successful JSON result must not depend on a second
+        // invocation, and must not be counted twice when both probes work.
+        if !gpus
+            .iter()
+            .any(|gpu| gpu.backend == GpuBackend::Metal && gpu.unified_memory)
+            && let Some(vram) = Self::detect_apple_gpu(total_ram_gb)
+        {
             let name = if cpu_name.to_lowercase().contains("apple") {
                 cpu_name.to_string()
             } else {
@@ -281,6 +365,9 @@ impl SystemSpecs {
                 backend: GpuBackend::Metal,
                 count: 1,
                 unified_memory: true,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             });
         }
 
@@ -290,39 +377,15 @@ impl SystemSpecs {
             gpus.extend(ascend);
         }
 
-        // Vulkan fallback (e.g. Android/Termux with Turnip)
-        let has_rocm_gpu = gpus.iter().any(|g| g.backend == GpuBackend::Rocm);
-        for vulkan_gpu in Self::detect_vulkan_gpu_info() {
-            // When a ROCm AMD GPU is already detected, skip any Vulkan AMD/RADV
-            // devices — they represent the same physical GPU and ROCm is the
-            // higher-quality detection path (provides real VRAM and product name).
-            if has_rocm_gpu {
-                let vk_lower = vulkan_gpu.name.to_lowercase();
-                if vk_lower.contains("amd")
-                    || vk_lower.contains("radeon")
-                    || vk_lower.contains("radv")
-                {
-                    continue;
-                }
-            }
-            let dominated = gpus
-                .iter_mut()
-                .find(|existing| Self::is_same_gpu_name(&existing.name, &vulkan_gpu.name));
-            match dominated {
-                Some(existing) => {
-                    // The earlier detection path may know the device but not
-                    // its VRAM (e.g. discrete Intel Arc when the sysfs VRAM
-                    // files are absent) — if the Vulkan path ever supplies a
-                    // real value, adopt it rather than dropping it (#609).
-                    if !existing.unified_memory
-                        && existing.vram_gb.unwrap_or(0.0) == 0.0
-                        && vulkan_gpu.vram_gb.unwrap_or(0.0) > 0.0
-                    {
-                        existing.vram_gb = vulkan_gpu.vram_gb;
-                    }
-                }
-                None => gpus.push(vulkan_gpu),
-            }
+        // Vulkan fallback (e.g. Android/Termux with Turnip). Earlier sources
+        // keep priority because they provide better names and VRAM values.
+        gpus = Self::merge_gpu_sources(gpus, Self::detect_vulkan_gpu_info());
+
+        // Apple Silicon under Asahi Linux (issue #1267). The GPU is not on PCI
+        // and has no vendor tool, so it is found by its DRM driver.
+        if cfg!(target_os = "linux") && Self::has_asahi_gpu(std::path::Path::new("/sys/class/drm"))
+        {
+            Self::apply_asahi_unified_gpu(&mut gpus, total_ram_gb);
         }
 
         // When both discrete and integrated GPUs are present, drop the
@@ -345,6 +408,45 @@ impl SystemSpecs {
         gpus
     }
 
+    /// Pure half of the Ryzen AI MAX unified-memory override: mark the APU's
+    /// Radeon as a unified-memory device whose pool is `apu_pool_gb`, or
+    /// synthesize one when no probe found it. Split from `detect_all_gpus`
+    /// so the issue-#964 fixture (rocm-smi reporting a 96 GB carveout that
+    /// this override used to replace with the ~31 GB leftover RAM) can be
+    /// regression-tested without shelling out.
+    fn apply_amd_unified_apu_override(gpus: &mut Vec<GpuInfo>, cpu_name: &str, apu_pool_gb: f64) {
+        if !is_amd_unified_memory_apu(cpu_name) {
+            return;
+        }
+        let amd_idx = gpus.iter().position(|g| {
+            let lower = g.name.to_lowercase();
+            lower.contains("amd") || lower.contains("radeon")
+        });
+        if let Some(idx) = amd_idx {
+            gpus[idx].unified_memory = true;
+            gpus[idx].vram_gb = Some(apu_pool_gb);
+            // When detection could only produce a generic name (e.g. rocm-smi
+            // reported "N/A"), use the APU model instead — it names the iGPU
+            // (e.g. "AMD Ryzen AI MAX+ 395 w/ Radeon 8060S"), giving a stable
+            // hardware identity for the leaderboard.
+            if is_generic_amd_gpu_name(&gpus[idx].name) {
+                gpus[idx].name = format!("{cpu_name} (integrated)");
+            }
+        } else {
+            // No AMD GPU found via other methods; create one.
+            gpus.push(GpuInfo {
+                name: format!("{cpu_name} (integrated)"),
+                vram_gb: Some(apu_pool_gb),
+                backend: GpuBackend::Vulkan,
+                count: 1,
+                unified_memory: true,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            });
+        }
+    }
+
     /// Detect NVIDIA GPUs via nvidia-smi. Returns one GpuInfo per unique model,
     /// with count and per-card VRAM for same-model multi-GPU setups.
     ///
@@ -352,6 +454,14 @@ impl SystemSpecs {
     /// Blackwell platforms). Falls back to the standard 2-column query if the field
     /// is unavailable on older nvidia-smi versions.
     fn detect_nvidia_gpus() -> Vec<GpuInfo> {
+        let mut gpus = Self::detect_nvidia_gpus_by_memory();
+        if !gpus.is_empty() {
+            Self::attach_nvidia_pcie_links(&mut gpus);
+        }
+        gpus
+    }
+
+    fn detect_nvidia_gpus_by_memory() -> Vec<GpuInfo> {
         // Try the extended query first (addressing_mode,memory.total,name).
         // On NVIDIA Tegra / Grace Blackwell, addressing_mode returns "ATS"
         // (Address Translation Services) which signals unified CPU+GPU memory.
@@ -377,12 +487,75 @@ impl SystemSpecs {
         Self::parse_nvidia_smi_list(&text)
     }
 
+    /// Query the PCIe link of each NVIDIA card in its own `nvidia-smi` call,
+    /// so a driver that does not know these fields leaves the rest of the
+    /// detection alone.
+    fn attach_nvidia_pcie_links(gpus: &mut [GpuInfo]) {
+        let Ok(output) = std::process::Command::new("nvidia-smi")
+            .arg(NVIDIA_SMI_PCIE_QUERY)
+            .arg("--format=csv,noheader,nounits")
+            .output()
+        else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let Ok(text) = String::from_utf8(output.stdout) else {
+            return;
+        };
+        Self::apply_nvidia_pcie_links(gpus, &text);
+    }
+
+    /// Give each GPU group the links of its cards, matched by name like the
+    /// memory query groups them. A group whose card count does not match is
+    /// left without links rather than given another model's.
+    fn apply_nvidia_pcie_links(gpus: &mut [GpuInfo], text: &str) {
+        let mut links = Self::parse_nvidia_smi_pcie(text);
+        for gpu in gpus.iter_mut().filter(|g| g.backend == GpuBackend::Cuda) {
+            if let Some(cards) = links.remove(&gpu.name)
+                && cards.len() == gpu.count as usize
+            {
+                gpu.pcie_links = cards;
+            }
+        }
+    }
+
+    /// Parse `nvidia-smi --query-gpu=` [`NVIDIA_SMI_PCIE_QUERY`] output into
+    /// links per GPU name, in card order. Fields the driver cannot report
+    /// (`[N/A]`) are `None`; a card that reports no width at all (Jetson,
+    /// Grace C2C, some VMs) gets no link.
+    fn parse_nvidia_smi_pcie(text: &str) -> BTreeMap<String, Vec<PcieLink>> {
+        let mut links: BTreeMap<String, Vec<PcieLink>> = BTreeMap::new();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.trim().splitn(6, ',').collect();
+            if parts.len() < 6 {
+                continue;
+            }
+            let field = |i: usize| parts[i].trim().parse::<u8>().ok().filter(|v| *v > 0);
+            let link = PcieLink {
+                index: parts[0].trim().parse().ok(),
+                generation: field(1),
+                width: field(2),
+                max_generation: field(3),
+                max_width: field(4),
+            };
+            if link.width.is_none() && link.max_width.is_none() {
+                continue;
+            }
+            let name = parts[5].trim();
+            let name = if name.is_empty() { "NVIDIA GPU" } else { name };
+            links.entry(name.to_string()).or_default().push(link);
+        }
+        links
+    }
+
     /// Try nvidia-smi with `addressing_mode` column. Returns `None` if the
     /// query fails (e.g. older driver that doesn't support the field), so the
     /// caller can fall back to the standard query.
     fn try_nvidia_smi_with_addressing_mode() -> Option<Vec<GpuInfo>> {
         let output = std::process::Command::new("nvidia-smi")
-            .arg("--query-gpu=addressing_mode,memory.total,name")
+            .arg("--query-gpu=addressing_mode,memory.total,memory.free,name")
             .arg("--format=csv,noheader,nounits")
             .output()
             .ok()?;
@@ -395,13 +568,20 @@ impl SystemSpecs {
         Some(Self::parse_nvidia_smi_extended(&text))
     }
 
-    /// Parse `nvidia-smi --query-gpu=addressing_mode,memory.total,name`.
+    /// Parse `nvidia-smi --query-gpu=addressing_mode,memory.total,memory.free,name`.
     /// Detects unified memory when addressing_mode is "ATS" and VRAM is
     /// unavailable — common on NVIDIA Tegra / Grace Blackwell (DGX Spark).
     /// Falls back to system RAM via /proc/meminfo as the unified memory pool.
+    ///
+    /// The `memory.free` column is optional so output captured before it was
+    /// queried (`addressing_mode,memory.total,name`) still parses.
     fn parse_nvidia_smi_extended(text: &str) -> Vec<GpuInfo> {
-        // Track per-model: (count, per_card_vram_mb, is_unified)
-        let mut grouped: BTreeMap<String, (u32, f64, bool)> = BTreeMap::new();
+        // Track per-model: (count, per_card_vram_mb, is_unified, free_mb,
+        // free_each). free_mb is the sum over the model's cards, and
+        // drops to None as soon as one card does not report it: a partial sum
+        // would understate what is free.
+        type Group = (u32, f64, bool, Option<f64>, Vec<f64>);
+        let mut grouped: BTreeMap<String, Group> = BTreeMap::new();
         let total_ram_gb = read_proc_meminfo_total_gb();
 
         for line in text.lines() {
@@ -409,7 +589,7 @@ impl SystemSpecs {
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.splitn(3, ',').collect();
+            let parts: Vec<&str> = line.splitn(4, ',').collect();
             if parts.len() < 3 {
                 continue;
             }
@@ -417,7 +597,19 @@ impl SystemSpecs {
             let addr_mode = parts[0].trim();
             let is_unified = addr_mode.eq_ignore_ascii_case("ATS");
 
-            let name = parts[2].trim().to_string();
+            // A fourth field means the third is memory.free: a number, or a
+            // bracketed placeholder such as "[N/A]" on unified-memory parts.
+            let third = parts[2].trim();
+            let has_free_column =
+                parts.len() == 4 && (third.parse::<f64>().is_ok() || third.starts_with('['));
+            let (free_mb, name) = if has_free_column {
+                (
+                    third.parse::<f64>().ok().filter(|mb| *mb >= 0.0),
+                    parts[3].trim().to_string(),
+                )
+            } else {
+                (None, parts[2..].join(",").trim().to_string())
+            };
             let name = if name.is_empty() {
                 "NVIDIA GPU".to_string()
             } else {
@@ -435,7 +627,10 @@ impl SystemSpecs {
                 estimate_vram_from_name(&name) * 1024.0
             };
 
-            let entry = grouped.entry(name).or_insert((0, 0.0, false));
+            let first_card = !grouped.contains_key(&name);
+            let entry = grouped
+                .entry(name)
+                .or_insert((0, 0.0, false, None, Vec::new()));
             entry.0 += 1;
             if vram_mb > entry.1 {
                 entry.1 = vram_mb;
@@ -443,6 +638,12 @@ impl SystemSpecs {
             if is_unified {
                 entry.2 = true;
             }
+            entry.3 = match (first_card, entry.3, free_mb) {
+                (true, _, free) => free,
+                (false, Some(sum), Some(free)) => Some(sum + free),
+                _ => None,
+            };
+            entry.4.extend(free_mb.map(|mb| mb / 1024.0));
         }
 
         if grouped.is_empty() {
@@ -451,17 +652,32 @@ impl SystemSpecs {
 
         grouped
             .into_iter()
-            .map(|(name, (count, per_card_vram_mb, is_unified))| GpuInfo {
-                name,
-                vram_gb: if per_card_vram_mb > 0.0 {
-                    Some(per_card_vram_mb / 1024.0)
-                } else {
-                    None
+            .map(
+                |(name, (count, per_card_vram_mb, is_unified, free_mb, free_each))| GpuInfo {
+                    name,
+                    vram_gb: if per_card_vram_mb > 0.0 {
+                        Some(per_card_vram_mb / 1024.0)
+                    } else {
+                        None
+                    },
+                    backend: GpuBackend::Cuda,
+                    count,
+                    unified_memory: is_unified,
+                    // A unified part's pool is system RAM, already tracked
+                    // by available_ram_gb.
+                    free_vram_gb: if is_unified {
+                        None
+                    } else {
+                        free_mb.map(|mb| mb / 1024.0)
+                    },
+                    free_vram_per_card_gb: if is_unified || free_mb.is_none() {
+                        Vec::new()
+                    } else {
+                        free_each
+                    },
+                    pcie_links: Vec::new(),
                 },
-                backend: GpuBackend::Cuda,
-                count,
-                unified_memory: is_unified,
-            })
+            )
             .collect()
     }
 
@@ -517,6 +733,9 @@ impl SystemSpecs {
                 backend: GpuBackend::Cuda,
                 count,
                 unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             })
             .collect()
     }
@@ -603,6 +822,9 @@ impl SystemSpecs {
             backend,
             count: gpu_count,
             unified_memory,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
         })
     }
 
@@ -840,6 +1062,9 @@ impl SystemSpecs {
                     backend: GpuBackend::Rocm,
                     count,
                     unified_memory: false,
+                    free_vram_gb: None,
+                    free_vram_per_card_gb: Vec::new(),
+                    pcie_links: Vec::new(),
                 }
             })
             .collect()
@@ -855,13 +1080,50 @@ impl SystemSpecs {
             return Vec::new();
         }
 
-        let entries = match std::fs::read_dir("/sys/class/drm") {
+        Self::detect_amd_gpu_sysfs_info_from_root(
+            std::path::Path::new("/sys/class/drm"),
+            |_, slot_hints| Self::get_amd_gpu_name_lspci(slot_hints),
+        )
+    }
+
+    /// Scan a sysfs-like DRM root for AMD GPUs. Extracted from
+    /// `detect_amd_gpu_sysfs_info` so tests can supply a fixture directory
+    /// and a stub name resolver without touching the host `/sys` tree or
+    /// `lspci`. No `cfg!(target_os = "linux")` guard here — the caller
+    /// (production wrapper) owns the platform check so that cross-platform
+    /// CI can exercise the fixture tests.
+    fn detect_amd_gpu_sysfs_info_from_root(
+        drm_root: &std::path::Path,
+        resolve_name: impl FnMut(&str, &[String]) -> Option<String>,
+    ) -> Vec<GpuInfo> {
+        let cards = Self::scan_amd_sysfs_cards(drm_root, resolve_name)
+            .into_iter()
+            .map(|card| {
+                // If sysfs gave no VRAM, try to estimate from the name.
+                let vram_gb = card.vram_gb.or_else(|| {
+                    let estimated = estimate_vram_from_name(&card.name);
+                    (estimated > 0.0).then_some(estimated)
+                });
+                AmdSysfsCard { vram_gb, ..card }
+            })
+            .collect();
+        Self::group_and_filter_amd_sysfs_cards(cards)
+    }
+
+    /// Enumerate the AMD (vendor 0x1002) `cardN` entries under a DRM root. VRAM comes only from
+    /// `mem_info_vram_total`, never from a name-based estimate, so a `Some`
+    /// here is a hardware reading; the carveout arithmetic in
+    /// [`Self::apu_total_ram_gb`] relies on that.
+    fn scan_amd_sysfs_cards(
+        drm_root: &std::path::Path,
+        mut resolve_name: impl FnMut(&str, &[String]) -> Option<String>,
+    ) -> Vec<AmdSysfsCard> {
+        let entries = match std::fs::read_dir(drm_root) {
             Ok(e) => e,
             Err(_) => return Vec::new(),
         };
 
-        // Collect per-card (name, vram) pairs.
-        let mut cards: Vec<(String, Option<f64>)> = Vec::new();
+        let mut cards: Vec<AmdSysfsCard> = Vec::new();
 
         for entry in entries.flatten() {
             let card_path = entry.path();
@@ -883,13 +1145,25 @@ impl SystemSpecs {
 
             // Found an AMD GPU. Try to read VRAM.
             let mut vram_gb: Option<f64> = None;
+            let mut free_vram_gb: Option<f64> = None;
             let vram_path = device_path.join("mem_info_vram_total");
             if let Ok(vram_str) = std::fs::read_to_string(&vram_path)
                 && let Ok(vram_bytes) = vram_str.trim().parse::<u64>()
                 && vram_bytes > 0
             {
                 vram_gb = Some(vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+                // amdgpu exposes usage next to the total; no ROCm needed.
+                if let Ok(used_str) =
+                    std::fs::read_to_string(device_path.join("mem_info_vram_used"))
+                    && let Ok(used_bytes) = used_str.trim().parse::<u64>()
+                {
+                    free_vram_gb = Some(
+                        vram_bytes.saturating_sub(used_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+                    );
+                }
             }
+
+            let pcie_link = Self::sysfs_pcie_link(&device_path);
 
             // Resolve this card's PCI slot so lspci yields a per-card name.
             let mut slot_hints: Vec<String> = Vec::new();
@@ -901,38 +1175,115 @@ impl SystemSpecs {
                 }
             }
 
-            // Try to get GPU name from lspci
-            let gpu_name = Self::get_amd_gpu_name_lspci(&slot_hints);
-            let name = gpu_name.unwrap_or_else(|| "AMD GPU".to_string());
+            // Resolve GPU name via the injected resolver.
+            let name = resolve_name(&fname, &slot_hints).unwrap_or_else(|| "AMD GPU".to_string());
 
-            // If we still don't have VRAM, try to estimate from name
-            if vram_gb.is_none() {
-                let estimated = estimate_vram_from_name(&name);
-                if estimated > 0.0 {
-                    vram_gb = Some(estimated);
-                }
-            }
-
-            cards.push((name, vram_gb));
+            cards.push(AmdSysfsCard {
+                name,
+                vram_gb,
+                free_vram_gb,
+                pcie_link,
+            });
         }
 
-        Self::group_and_filter_amd_sysfs_cards(cards)
+        cards
+    }
+
+    /// The PCIe lane widths of a GPU's slot, from sysfs. Cards that carry their
+    /// own PCIe switch (Navi 31 behind AMD's "Navi 10 XL" ports, Intel Arc)
+    /// report the switch's internal link in the GPU's own `current_link_width`
+    /// and `max_link_width`, so the link is read from the device right below
+    /// the root port on the GPU's path: the card's upstream switch port when it
+    /// has one, the GPU itself when it doesn't. A switch between the root port
+    /// and the card, such as a board-level one, is read instead of the card.
+    /// `None` when that device can't be resolved or its widths can't be read.
+    fn sysfs_slot_pcie_link(gpu_dir: &std::path::Path) -> Option<PcieLink> {
+        Self::sysfs_device_below_root_port(gpu_dir)
+            .and_then(|dir| Self::read_sysfs_pcie_widths(&dir))
+    }
+
+    /// [`Self::sysfs_slot_pcie_link`], falling back to the GPU's own files when
+    /// it has nothing, which is what the AMD scanner read before.
+    fn sysfs_pcie_link(gpu_dir: &std::path::Path) -> Option<PcieLink> {
+        Self::sysfs_slot_pcie_link(gpu_dir).or_else(|| Self::read_sysfs_pcie_widths(gpu_dir))
+    }
+
+    /// The device right below the root port on the canonical sysfs path of
+    /// `gpu_dir` (`/sys/devices/pci<domain>:<bus>/<root port>/<device>/...`).
+    /// `None` when the path doesn't resolve to a chain of PCI devices under a
+    /// root bus, or when the GPU sits on the root bus with no root port above.
+    fn sysfs_device_below_root_port(gpu_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let gpu = std::fs::canonicalize(gpu_dir).ok()?;
+        let chain: Vec<&std::path::Path> = gpu.ancestors().collect();
+        let name = |dir: &std::path::Path| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        };
+        let root_bus = chain
+            .iter()
+            .position(|dir| name(dir).is_some_and(|name| is_sysfs_pci_root_bus(&name)))?;
+        // chain[root_bus - 1] is the root port, chain[root_bus - 2] the device below it.
+        let below_root_port = root_bus.checked_sub(2)?;
+        chain[..root_bus]
+            .iter()
+            .all(|dir| name(dir).is_some_and(|name| is_sysfs_pci_address(&name)))
+            .then(|| chain[below_root_port].to_path_buf())
+    }
+
+    /// `current_link_width` and `max_link_width` of a sysfs PCI device, `None`
+    /// when either is missing, malformed, zero, or outside the positive `u8`
+    /// range.
+    fn read_sysfs_pcie_widths(dir: &std::path::Path) -> Option<PcieLink> {
+        let read_width = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .ok()?
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|width| *width > 0)
+        };
+        Some(PcieLink {
+            index: None,
+            generation: None,
+            width: Some(read_width("current_link_width")?),
+            max_generation: None,
+            max_width: Some(read_width("max_link_width")?),
+        })
     }
 
     /// Group sysfs AMD cards by model name and drop integrated GPUs when a
     /// discrete card is present. Pure so the #303/#638 multi-GPU
     /// configurations can be regression-tested without a live sysfs.
-    fn group_and_filter_amd_sysfs_cards(cards: Vec<(String, Option<f64>)>) -> Vec<GpuInfo> {
-        // Group identical models, tracking count and max per-card VRAM.
-        let mut grouped: BTreeMap<String, (u32, Option<f64>)> = BTreeMap::new();
-        for (name, vram_gb) in cards {
-            let entry = grouped.entry(name).or_insert((0, None));
+    fn group_and_filter_amd_sysfs_cards(cards: Vec<AmdSysfsCard>) -> Vec<GpuInfo> {
+        // Group identical models, tracking count, max per-card VRAM, and free
+        // VRAM summed over the model's cards (None once any card lacks it).
+        type Group = (
+            u32,
+            Option<f64>,
+            Option<f64>,
+            Vec<f64>,
+            Vec<Option<PcieLink>>,
+        );
+        let mut grouped: BTreeMap<String, Group> = BTreeMap::new();
+        for card in cards {
+            let first_card = !grouped.contains_key(&card.name);
+            let entry = grouped
+                .entry(card.name)
+                .or_insert((0, None, None, Vec::new(), Vec::new()));
             entry.0 += 1;
-            match (entry.1, vram_gb) {
+            match (entry.1, card.vram_gb) {
                 (Some(existing), Some(new)) if new > existing => entry.1 = Some(new),
-                (None, Some(_)) => entry.1 = vram_gb,
+                (None, Some(_)) => entry.1 = card.vram_gb,
                 _ => {}
             }
+            entry.2 = match (first_card, entry.2, card.free_vram_gb) {
+                (true, _, free) => free,
+                (false, Some(sum), Some(free)) => Some(sum + free),
+                _ => None,
+            };
+            entry.3.extend(card.free_vram_gb);
+            entry.4.push(card.pcie_link);
         }
 
         // Filter out integrated GPUs when discrete GPUs are present. A card
@@ -941,25 +1292,40 @@ impl SystemSpecs {
         // integrated-class. Requiring Some(vram) here silently dropped
         // discrete cards with an unreadable mem_info_vram_total and a name
         // missing from the VRAM estimate table.
-        let has_discrete = grouped.iter().any(|(name, (_, vram))| {
+        let has_discrete = grouped.iter().any(|(name, (_, vram, _, _, _))| {
             !Self::is_integrated_gpu_name(name) && vram.unwrap_or(0.0) > 2.0
         });
         if has_discrete {
-            grouped.retain(|name, (_, vram)| {
+            grouped.retain(|name, (_, vram, _, _, _)| {
                 !Self::is_integrated_gpu_name(name) && vram.is_none_or(|v| v > 2.0)
             });
         }
 
         grouped
             .into_iter()
-            .map(|(name, (count, vram_gb))| GpuInfo {
-                name,
-                // AMD GPU without ROCm — Vulkan is the most likely backend
-                vram_gb,
-                backend: GpuBackend::Vulkan,
-                count,
-                unified_memory: false,
-            })
+            .map(
+                |(name, (count, vram_gb, free_vram_gb, free_each, pcie_each))| GpuInfo {
+                    name,
+                    // AMD GPU without ROCm — Vulkan is the most likely backend
+                    vram_gb,
+                    backend: GpuBackend::Vulkan,
+                    count,
+                    unified_memory: false,
+                    free_vram_gb,
+                    free_vram_per_card_gb: if free_vram_gb.is_some() {
+                        free_each
+                    } else {
+                        Vec::new()
+                    },
+                    pcie_links: if pcie_each.len() == count as usize
+                        && pcie_each.iter().all(Option::is_some)
+                    {
+                        pcie_each.into_iter().flatten().collect()
+                    } else {
+                        Vec::new()
+                    },
+                },
+            )
             .collect()
     }
 
@@ -1031,7 +1397,19 @@ impl SystemSpecs {
     }
 
     /// Read lspci output, with host fallback for containerized environments.
+    ///
+    /// Memoized for the life of the process. The PCI topology does not change
+    /// under us, and `lspci -nnD` is slow enough to matter (~340 ms on a
+    /// Ryzen AI Max+ 395): it is consulted once per AMD card for naming, by
+    /// the NVIDIA and Intel fallbacks, and again by the APU carveout scan
+    /// added in 1.1.13, which together cost `llmfit system` 300 ms and
+    /// `llmfit fit` 600 ms over 1.1.12.
     fn lspci_output() -> Option<String> {
+        static LSPCI: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        LSPCI.get_or_init(Self::run_lspci).clone()
+    }
+
+    fn run_lspci() -> Option<String> {
         let local = std::process::Command::new("lspci")
             .arg("-nnD")
             .output()
@@ -1212,22 +1590,70 @@ impl SystemSpecs {
         entries
     }
 
-    /// Windows RAM figure for AMD APUs with a BIOS UMA carveout (issue #810).
+    /// RAM figure for AMD APUs with a BIOS UMA carveout (issues #810, #964).
     ///
     /// The OS view of RAM excludes the carveout, so a 32 GB machine with an
-    /// 8 GB frame buffer reports ~24 GB. For AMD APUs, prefer installed DIMM
-    /// capacity (`Win32_PhysicalMemory`, unaffected by the carveout) when the
-    /// gap is carveout-sized. Everything else keeps the sysinfo figure, as
-    /// does any failure of the WMI query. `available_ram_gb` is untouched
-    /// either way, so fit grading against currently-free RAM is unaffected.
-    fn windows_apu_total_ram_gb(cpu_name: &str, sysinfo_total_gb: f64) -> f64 {
+    /// 8 GB frame buffer reports ~24 GB, and a 128 GB Strix Halo with 96 GB
+    /// given to the GPU reports ~31 GB. For AMD APUs, recover the installed
+    /// total:
+    ///
+    /// * Windows: installed DIMM capacity (`Win32_PhysicalMemory`, read from
+    ///   SMBIOS and unaffected by the carveout), preferred when the gap is
+    ///   carveout-sized.
+    /// * Linux: the carveout itself, added back. amdgpu exposes it verbatim
+    ///   as the integrated GPU's `mem_info_vram_total`; nothing in sysfs
+    ///   reports the installed total directly.
+    ///
+    /// Everything else keeps the sysinfo figure, as does any failure of the
+    /// platform query. `available_ram_gb` is untouched either way, so fit
+    /// grading against currently-free RAM is unaffected.
+    fn apu_total_ram_gb(cpu_name: &str, sysinfo_total_gb: f64) -> f64 {
         if !is_amd_apu(cpu_name) {
             return sysinfo_total_gb;
         }
-        match detect_windows_physical_total_ram_gb() {
-            Some(physical) => apply_ram_carveout_override(sysinfo_total_gb, physical),
+        if cfg!(target_os = "windows") {
+            return match detect_windows_physical_total_ram_gb() {
+                Some(physical) => apply_ram_carveout_override(sysinfo_total_gb, physical),
+                None => sysinfo_total_gb,
+            };
+        }
+        match Self::linux_apu_uma_carveout_gb() {
+            Some(carveout) => sysinfo_total_gb + carveout,
             None => sysinfo_total_gb,
         }
+    }
+
+    /// The BIOS UMA carveout of the APU's integrated GPU on Linux, read from
+    /// amdgpu's `mem_info_vram_total`. `None` off Linux, without sysfs, or
+    /// when the integrated card cannot be singled out (see
+    /// [`Self::apu_uma_carveout_from_cards`]).
+    fn linux_apu_uma_carveout_gb() -> Option<f64> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let cards =
+            Self::scan_amd_sysfs_cards(std::path::Path::new("/sys/class/drm"), |_, hints| {
+                Self::get_amd_gpu_name_lspci(hints)
+            });
+        Self::apu_uma_carveout_from_cards(&cards)
+    }
+
+    /// Pick the integrated GPU's measured VRAM out of the AMD cards sysfs
+    /// exposes; on an APU that is the firmware carveout. Exactly one
+    /// integrated-class card with a readable `mem_info_vram_total` is
+    /// required: a lone discrete card (iGPU disabled in BIOS) or two
+    /// integrated-looking cards yield nothing rather than a guess, since the
+    /// figure is added straight onto the RAM total.
+    fn apu_uma_carveout_from_cards(cards: &[AmdSysfsCard]) -> Option<f64> {
+        let mut igpu_vram = cards
+            .iter()
+            .filter(|card| Self::is_integrated_gpu_name(&card.name))
+            .filter_map(|card| card.vram_gb);
+        let carveout = igpu_vram.next()?;
+        if igpu_vram.next().is_some() {
+            return None;
+        }
+        Some(carveout)
     }
 
     /// Fallback Windows GPU detection via wmic (works on older systems).
@@ -1260,22 +1686,9 @@ impl SystemSpecs {
             if parts.len() >= 3 {
                 let raw_vram: u64 = parts[1].trim().parse().unwrap_or(0);
                 let name = parts[2..].join(",").trim().to_string();
-                let lower = name.to_lowercase();
-                if lower.contains("microsoft")
-                    || lower.contains("basic")
-                    || lower.contains("virtual")
-                {
-                    continue;
+                if let Some(gpu) = Self::windows_gpu_from_wmi(name, raw_vram) {
+                    gpus.push(gpu);
                 }
-                let backend = Self::infer_gpu_backend(&name);
-                let vram_gb = Self::resolve_wmi_vram(raw_vram, &name);
-                gpus.push(GpuInfo {
-                    name,
-                    vram_gb,
-                    backend,
-                    count: 1,
-                    unified_memory: false,
-                });
             }
         }
         gpus
@@ -1289,33 +1702,78 @@ impl SystemSpecs {
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.splitn(2, '|').collect();
-            let name = parts[0].trim().to_string();
-            let raw_vram: u64 = parts
-                .get(1)
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(0);
-
-            let lower = name.to_lowercase();
-            if lower.contains("microsoft")
-                || lower.contains("basic")
-                || lower.contains("virtual")
-                || lower.is_empty()
-            {
+            let Some((name, raw_vram)) = line.split_once('|') else {
                 continue;
-            }
+            };
+            let Ok(raw_vram) = raw_vram.trim().parse::<u64>() else {
+                continue;
+            };
+            let name = name.trim().to_string();
 
-            let backend = Self::infer_gpu_backend(&name);
-            let vram_gb = Self::resolve_wmi_vram(raw_vram, &name);
-            gpus.push(GpuInfo {
-                name,
-                vram_gb,
-                backend,
-                count: 1,
-                unified_memory: false,
-            });
+            if let Some(gpu) = Self::windows_gpu_from_wmi(name, raw_vram) {
+                gpus.push(gpu);
+            }
         }
         gpus
+    }
+
+    /// Convert one Win32_VideoController row into an inference-capable GPU.
+    fn windows_gpu_from_wmi(name: String, raw_vram: u64) -> Option<GpuInfo> {
+        let lower = name.to_lowercase();
+        if lower.is_empty()
+            || lower.contains("microsoft")
+            || lower.contains("basic")
+            || lower.contains("virtual")
+            || Self::is_legacy_intel_igpu_name(&name)
+        {
+            return None;
+        }
+
+        Some(GpuInfo {
+            backend: Self::infer_gpu_backend(&name),
+            vram_gb: Self::resolve_wmi_vram(raw_vram, &name),
+            name,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        })
+    }
+
+    /// Intel HD / UHD Graphics has no useful LLM compute: it predates the
+    /// integrated generations current oneAPI runtimes target, and even with
+    /// SYCL configured it runs slower than the CPU beside it (a UHD 630 box
+    /// in issue #964 ran every Ollama load at 100% CPU). Its "VRAM" is a
+    /// shared-memory aperture (WMI AdapterRAM) or the whole RAM pool echoed
+    /// back (lspci / Vulkan), so exposing it as a GPU double-counts system
+    /// RAM and routes fits through GPU mode (issues #840, #964). Iris Xe and
+    /// Arc integrated GPUs are kept: they are real SYCL / Vulkan targets with
+    /// a unified pool (issue #609).
+    fn is_legacy_intel_igpu_name(name: &str) -> bool {
+        let lower = name.to_lowercase();
+        let legacy_codename = lower.contains("integrated graphics controller")
+            && [
+                "sandybridge",
+                "sandy bridge",
+                "ivybridge",
+                "ivy bridge",
+                "haswell",
+                "broadwell",
+            ]
+            .iter()
+            .any(|generation| lower.contains(generation));
+        let legacy_generation = lower.contains("graphics controller")
+            && [
+                "2nd generation core processor",
+                "2nd gen core processor",
+                "3rd gen core processor",
+                "4th gen core processor",
+            ]
+            .iter()
+            .any(|generation| lower.contains(generation));
+        lower.contains("intel")
+            && (lower.contains("hd graphics") || legacy_codename || legacy_generation)
     }
 
     /// When both discrete and integrated GPUs are detected on Windows,
@@ -1379,11 +1837,13 @@ impl SystemSpecs {
             return true;
         }
 
-        // Intel integrated: UHD, HD Graphics, Iris (but NOT Intel Arc discrete)
+        // Intel: integrated unless the name carries a discrete Arc product
+        // code. A Core Ultra iGPU names no series at all — "Intel(R) Graphics"
+        // on Windows, "Intel Arc Graphics 130V/140V" from lspci — so matching
+        // on UHD/HD/Iris alone let it through as if it were a second dGPU and
+        // its shared-memory aperture inflated the pool (issue #1096).
         if lower.contains("intel") {
-            return lower.contains("uhd")
-                || lower.contains("hd graphics")
-                || (lower.contains("iris") && !lower.contains("arc"));
+            return !Self::has_intel_arc_product_code(&lower);
         }
 
         // AMD integrated: "Radeon Graphics" or "Radeon(TM) Graphics" without
@@ -1398,6 +1858,27 @@ impl SystemSpecs {
         }
 
         false
+    }
+
+    /// True for a discrete Intel Arc product code: the A/B series token of
+    /// "Arc A770", "Arc B580" or "Arc Pro B60". Windows inserts "(TM)" between
+    /// the family and the code, so the code is matched on its own shape rather
+    /// than its position. No iGPU name carries one, which is what makes the
+    /// absence of a code conclusive rather than merely suggestive.
+    ///
+    /// Mobile discrete parts append an `m` to the same shape — "Arc A370M",
+    /// "Arc Pro A60M" — so an optional trailing `m` is stripped before the
+    /// digits are checked, widening the token to 3-5 characters.
+    fn has_intel_arc_product_code(lower: &str) -> bool {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| (3..=5).contains(&tok.len()))
+            .any(|tok| {
+                let code = tok.strip_suffix('m').unwrap_or(tok);
+                matches!(code.as_bytes()[0], b'a' | b'b')
+                    && code.as_bytes()[1].is_ascii_digit()
+                    && code.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+            })
     }
 
     /// True for AMD's mobile-iGPU naming: "Radeon" plus a bare three-digit
@@ -1461,21 +1942,34 @@ impl SystemSpecs {
     /// Integrated GPUs (always at PCI address 00:02.0 on Intel platforms)
     /// share system RAM and are reported as unified-memory devices with the
     /// full RAM pool, matching the AMD APU and Apple Silicon conventions.
+    /// Legacy HD / UHD iGPUs are skipped entirely (see
+    /// [`Self::is_legacy_intel_igpu_name`]).
     fn detect_intel_gpus(total_ram_gb: f64) -> Vec<GpuInfo> {
-        if let Some(text) = Self::lspci_output() {
-            let gpus = Self::parse_intel_gpus_from_lspci(
-                &text,
+        let lspci = Self::lspci_output();
+        Self::detect_intel_gpus_with_sources(
+            total_ram_gb,
+            lspci.as_deref(),
+            std::path::Path::new("/sys/class/drm"),
+        )
+    }
+
+    fn detect_intel_gpus_with_sources(
+        total_ram_gb: f64,
+        lspci: Option<&str>,
+        drm_root: &std::path::Path,
+    ) -> Vec<GpuInfo> {
+        if let Some(text) = lspci {
+            return Self::parse_intel_gpus_from_lspci(
+                text,
                 total_ram_gb,
                 Self::intel_dgpu_vram_gb_from_sysfs,
+                Self::intel_dgpu_pcie_link_from_sysfs,
             );
-            if !gpus.is_empty() {
-                return gpus;
-            }
         }
 
         // Fallback: lspci unavailable — sysfs vendor ID at least tells us an
         // Intel GPU exists, but not whether it's integrated or discrete.
-        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        if let Ok(entries) = std::fs::read_dir(drm_root) {
             for entry in entries.flatten() {
                 let card_path = entry.path();
                 let fname = match card_path.file_name().and_then(|f| f.to_str()) {
@@ -1496,6 +1990,9 @@ impl SystemSpecs {
                         backend: GpuBackend::Sycl,
                         count: 1,
                         unified_memory: false,
+                        free_vram_gb: None,
+                        free_vram_per_card_gb: Vec::new(),
+                        pcie_links: Vec::new(),
                     }];
                 }
             }
@@ -1506,13 +2003,15 @@ impl SystemSpecs {
 
     /// Classify Intel display controllers from `lspci -nnD` output.
     /// Separated from [`Self::detect_intel_gpus`] so real lspci captures can
-    /// be used as regression fixtures; `dgpu_vram_gb` maps a discrete card's
-    /// PCI address to its dedicated VRAM (sysfs in production, a fixture in
-    /// tests).
+    /// be used as regression fixtures; `dgpu_vram_gb` and `dgpu_pcie_link` map
+    /// a discrete card's PCI address to its dedicated VRAM and its PCIe link
+    /// (sysfs in production, a fixture in tests). Integrated GPUs get no link:
+    /// they sit on the CPU die.
     fn parse_intel_gpus_from_lspci(
         text: &str,
         total_ram_gb: f64,
         dgpu_vram_gb: impl Fn(&str) -> Option<f64>,
+        dgpu_pcie_link: impl Fn(&str) -> Option<PcieLink>,
     ) -> Vec<GpuInfo> {
         let mut gpus = Vec::new();
         for line in text.lines() {
@@ -1524,6 +2023,9 @@ impl SystemSpecs {
                 continue;
             }
             let name = Self::intel_name_from_lspci_line(line);
+            if Self::is_legacy_intel_igpu_name(&name) {
+                continue;
+            }
             // Intel iGPUs live at PCI 00:02.0 on the root complex; discrete
             // cards enumerate behind a bridge on a nonzero bus.
             let addr = line.split_whitespace().next().unwrap_or("");
@@ -1535,6 +2037,9 @@ impl SystemSpecs {
                     backend: GpuBackend::Sycl,
                     count: 1,
                     unified_memory: true,
+                    free_vram_gb: None,
+                    free_vram_per_card_gb: Vec::new(),
+                    pcie_links: Vec::new(),
                 });
             } else {
                 gpus.push(GpuInfo {
@@ -1543,6 +2048,9 @@ impl SystemSpecs {
                     backend: GpuBackend::Sycl,
                     count: 1,
                     unified_memory: false,
+                    free_vram_gb: None,
+                    free_vram_per_card_gb: Vec::new(),
+                    pcie_links: dgpu_pcie_link(addr).into_iter().collect(),
                 });
             }
         }
@@ -1555,6 +2063,15 @@ impl SystemSpecs {
         Self::intel_dgpu_vram_gb_from_pci_dir(
             &std::path::Path::new("/sys/bus/pci/devices").join(pci_addr),
         )
+    }
+
+    /// PCIe link of a discrete Intel GPU, from sysfs by PCI address (as printed
+    /// by `lspci -nnD`), through [`Self::sysfs_slot_pcie_link`]: on Arc that is
+    /// the card's upstream port. There is no fallback to the GPU's own files:
+    /// an Arc GPU reports Gen1 x1 there, so a path that can't be resolved gives
+    /// no link rather than a wrong one.
+    fn intel_dgpu_pcie_link_from_sysfs(pci_addr: &str) -> Option<PcieLink> {
+        Self::sysfs_slot_pcie_link(&std::path::Path::new("/sys/bus/pci/devices").join(pci_addr))
     }
 
     /// Read a discrete Intel GPU's dedicated VRAM from its sysfs PCI device
@@ -1638,12 +2155,38 @@ impl SystemSpecs {
         }
 
         let text = String::from_utf8(output.stdout).ok()?;
+        Self::parse_apple_gpu_from_system_profiler(&text, total_ram_gb)
+    }
 
-        // Apple Silicon GPUs show "Apple M1/M2/M3/M4" in the chipset line.
-        // Discrete AMD/Intel GPUs on older Macs won't match.
+    /// Whether the primary GPU is an Apple Silicon GPU, named after its
+    /// chip, that runs through Vulkan: Mesa's driver on Asahi Linux (#1267).
+    /// llmfit's Apple bandwidth figures and measured presets come from macOS,
+    /// where llama.cpp and MLX run on Metal, so they don't describe it.
+    pub(crate) fn is_apple_gpu_on_vulkan(&self) -> bool {
+        self.backend == GpuBackend::Vulkan
+            && self
+                .gpu_name
+                .as_deref()
+                .is_some_and(Self::is_apple_silicon_gpu_name)
+    }
+
+    fn is_apple_silicon_gpu_name(name: &str) -> bool {
+        let lower = name.trim().trim_end_matches(':').to_ascii_lowercase();
+        lower == "apple gpu"
+            || ["apple m", "apple a"].iter().any(|prefix| {
+                lower
+                    .strip_prefix(prefix)
+                    .and_then(|suffix| suffix.chars().next())
+                    .is_some_and(|c| c.is_ascii_digit())
+            })
+    }
+
+    fn parse_apple_gpu_from_system_profiler(text: &str, total_ram_gb: f64) -> Option<f64> {
+        // Both M-series and A-series Macs have Apple Silicon GPUs. Match
+        // the device heading or chipset field, not arbitrary Apple branding.
         let is_apple_gpu = text.lines().any(|line| {
-            let lower = line.to_lowercase();
-            lower.contains("apple m") || lower.contains("apple gpu")
+            let line = line.trim();
+            Self::is_apple_silicon_gpu_name(line.strip_prefix("Chipset Model:").unwrap_or(line))
         });
 
         if is_apple_gpu {
@@ -1657,10 +2200,9 @@ impl SystemSpecs {
 
     /// Detect macOS Metal GPUs from system_profiler.
     ///
-    /// This covers Intel Macs with built-in Intel graphics and discrete AMD
-    /// Radeon GPUs. Apple Silicon is intentionally skipped because it is
-    /// handled by `detect_apple_gpu` as unified memory.
-    fn detect_macos_metal_gpus() -> Vec<GpuInfo> {
+    /// Apple Silicon uses the shared system RAM pool; Intel/AMD GPUs retain
+    /// the VRAM value reported by the profiler.
+    fn detect_macos_metal_gpus(total_ram_gb: f64) -> Vec<GpuInfo> {
         if !cfg!(target_os = "macos") {
             return Vec::new();
         }
@@ -1675,10 +2217,13 @@ impl SystemSpecs {
             return Vec::new();
         }
 
-        Self::parse_macos_metal_gpus_from_system_profiler_json(&output.stdout)
+        Self::parse_macos_metal_gpus_from_system_profiler_json(&output.stdout, total_ram_gb)
     }
 
-    fn parse_macos_metal_gpus_from_system_profiler_json(data: &[u8]) -> Vec<GpuInfo> {
+    fn parse_macos_metal_gpus_from_system_profiler_json(
+        data: &[u8],
+        total_ram_gb: f64,
+    ) -> Vec<GpuInfo> {
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(data) else {
             return Vec::new();
         };
@@ -1694,36 +2239,89 @@ impl SystemSpecs {
                     .and_then(|v| v.as_str())?
                     .trim()
                     .to_string();
-                let lower = name.to_lowercase();
-                if lower.contains("apple m") || lower.contains("apple gpu") {
-                    return None;
-                }
+                let unified_memory = Self::is_apple_silicon_gpu_name(&name);
 
                 let metal = entry
                     .get("spdisplays_mtlgpufamilysupport")
                     .and_then(|v| v.as_str())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-                if !metal {
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || entry.get("spdisplays_metal").and_then(|v| v.as_str())
+                        == Some("spdisplays_supported");
+                if !metal && !unified_memory {
                     return None;
                 }
 
-                let vram_gb = entry
-                    .get("spdisplays_vram")
-                    .or_else(|| entry.get("_spdisplays_vram"))
-                    .or_else(|| entry.get("spdisplays_vram_shared"))
-                    .and_then(|v| v.as_str())
-                    .and_then(parse_memory_size);
+                let vram_gb = if unified_memory {
+                    Some(total_ram_gb)
+                } else {
+                    entry
+                        .get("spdisplays_vram")
+                        .or_else(|| entry.get("_spdisplays_vram"))
+                        .or_else(|| entry.get("spdisplays_vram_shared"))
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_memory_size)
+                };
 
                 Some(GpuInfo {
                     name,
                     vram_gb,
                     backend: GpuBackend::Metal,
                     count: 1,
-                    unified_memory: false,
+                    unified_memory,
+                    free_vram_gb: None,
+                    free_vram_per_card_gb: Vec::new(),
+                    pcie_links: Vec::new(),
                 })
             })
             .collect()
+    }
+
+    /// Whether a sysfs-like DRM root has a `cardN` bound to `asahi`, the
+    /// Apple Silicon GPU driver on Asahi Linux. `apple-drm`, the display
+    /// controller's driver, is not a GPU and is not matched. The caller owns
+    /// the Linux check so the fixture tests run on every platform.
+    fn has_asahi_gpu(drm_root: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(drm_root) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Only look at cardN entries, not cardN-DP-1 etc.
+            if !name.starts_with("card") || name.contains('-') {
+                return false;
+            }
+            std::fs::read_to_string(entry.path().join("device").join("uevent"))
+                .is_ok_and(|uevent| uevent.lines().any(|line| line.trim() == "DRIVER=asahi"))
+        })
+    }
+
+    /// Mark the Asahi GPU as a unified-memory Vulkan device whose pool is
+    /// `pool_gb`, the whole of system RAM as on macOS. Metal does not exist
+    /// on Linux; Mesa's Vulkan driver is the GPU route there. When
+    /// `vulkaninfo` already listed the GPU (Mesa names it after the chip,
+    /// e.g. "Apple M1 Max (G13C C0)"), that entry is updated; otherwise one
+    /// is added.
+    fn apply_asahi_unified_gpu(gpus: &mut Vec<GpuInfo>, pool_gb: f64) {
+        let listed = gpus
+            .iter_mut()
+            .find(|g| g.backend == GpuBackend::Vulkan && Self::is_apple_silicon_gpu_name(&g.name));
+        match listed {
+            Some(gpu) => {
+                gpu.unified_memory = true;
+                gpu.vram_gb = Some(pool_gb);
+            }
+            None => gpus.push(GpuInfo {
+                name: "Apple Silicon GPU (Asahi)".to_string(),
+                vram_gb: Some(pool_gb),
+                backend: GpuBackend::Vulkan,
+                count: 1,
+                unified_memory: true,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            }),
+        }
     }
 
     fn has_command(command: &str) -> bool {
@@ -1768,13 +2366,32 @@ impl SystemSpecs {
         };
 
         let text = String::from_utf8_lossy(&output.stdout);
+        Self::parse_vulkan_gpus(&text)
+    }
+
+    fn parse_vulkan_gpus(text: &str) -> Vec<GpuInfo> {
         let mut grouped: BTreeMap<String, u32> = BTreeMap::new();
 
-        for name in Self::parse_vulkan_device_names(&text) {
-            if Self::is_software_vulkan_device(&name) {
+        for name in Self::parse_vulkan_device_names(text) {
+            if Self::is_software_vulkan_device(&name) || Self::is_legacy_intel_igpu_name(&name) {
                 continue;
             }
             *grouped.entry(name).or_insert(0) += 1;
+        }
+
+        // Mesa's Dozen driver wraps D3D12 adapters as "Microsoft Direct3D12 (<name>)".
+        // When the native driver also lists <name>, the wrapper is the same GPU twice.
+        let dozen_duplicates: Vec<String> = grouped
+            .keys()
+            .filter(|name| {
+                name.strip_prefix("Microsoft Direct3D12 (")
+                    .and_then(|inner| inner.strip_suffix(')'))
+                    .is_some_and(|inner| grouped.contains_key(inner))
+            })
+            .cloned()
+            .collect();
+        for name in dozen_duplicates {
+            grouped.remove(&name);
         }
 
         grouped
@@ -1785,8 +2402,39 @@ impl SystemSpecs {
                 name,
                 unified_memory: false,
                 vram_gb: None,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             })
             .collect()
+    }
+
+    fn merge_gpu_sources(mut primary: Vec<GpuInfo>, fallback: Vec<GpuInfo>) -> Vec<GpuInfo> {
+        for candidate in fallback {
+            let duplicate = primary
+                .iter_mut()
+                .find(|gpu| Self::is_same_gpu_name(&gpu.name, &candidate.name));
+            match duplicate {
+                Some(existing) => {
+                    if !existing.unified_memory
+                        && existing.vram_gb.unwrap_or(0.0) == 0.0
+                        && candidate.vram_gb.unwrap_or(0.0) > 0.0
+                    {
+                        existing.vram_gb = candidate.vram_gb;
+                    }
+                }
+                None => primary.push(candidate),
+            }
+        }
+
+        primary.sort_by(|a, b| {
+            let a_vram = a.vram_gb.unwrap_or(0.0);
+            let b_vram = b.vram_gb.unwrap_or(0.0);
+            b_vram
+                .partial_cmp(&a_vram)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        primary
     }
 
     fn is_same_gpu_name(existing_name: &str, candidate_name: &str) -> bool {
@@ -1942,6 +2590,7 @@ impl SystemSpecs {
             || lower.contains("lavapipe")
             || lower.contains("swiftshader")
             || lower.contains("software rasterizer")
+            || lower.contains("microsoft basic render driver")
         {
             return true;
         }
@@ -2008,6 +2657,9 @@ impl SystemSpecs {
                     backend: GpuBackend::Ascend,
                     count: 1,
                     unified_memory: false,
+                    free_vram_gb: None,
+                    free_vram_per_card_gb: Vec::new(),
+                    pcie_links: Vec::new(),
                 };
                 npu_infos.push(npu_info);
             }
@@ -2175,11 +2827,14 @@ impl SystemSpecs {
     /// If no GPU was detected, this creates a synthetic GPU entry.
     pub fn with_gpu_memory_override(mut self, vram_gb: f64) -> Self {
         if self.gpus.is_empty() {
-            // No GPU was detected; create a synthetic one.
-            let backend = if cfg!(target_arch = "aarch64")
-                || self.cpu_name.to_lowercase().contains("apple")
-            {
+            // No GPU was detected; create a synthetic one. Metal exists only
+            // on macOS: an ARM Linux box such as Asahi gets Vulkan instead.
+            let apple_silicon =
+                cfg!(target_arch = "aarch64") || self.cpu_name.to_lowercase().contains("apple");
+            let backend = if apple_silicon && cfg!(target_os = "macos") {
                 GpuBackend::Metal
+            } else if cfg!(target_arch = "aarch64") {
+                GpuBackend::Vulkan
             } else {
                 GpuBackend::Cuda
             };
@@ -2189,6 +2844,9 @@ impl SystemSpecs {
                 backend,
                 count: 1,
                 unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             });
             self.has_gpu = true;
             self.gpu_vram_gb = Some(vram_gb);
@@ -2197,8 +2855,11 @@ impl SystemSpecs {
             self.gpu_count = 1;
             self.backend = backend;
         } else {
-            // Override the primary (first) GPU's VRAM.
+            // Override the primary (first) GPU's VRAM. Its free-VRAM reading
+            // belongs to the real card, so it goes with the detected capacity.
             self.gpus[0].vram_gb = Some(vram_gb);
+            self.gpus[0].free_vram_gb = None;
+            self.gpus[0].free_vram_per_card_gb.clear();
             self.gpu_vram_gb = Some(vram_gb);
             // Update total VRAM: per-card VRAM * count.
             let count = self.gpus[0].count;
@@ -2209,6 +2870,18 @@ impl SystemSpecs {
         // simulated one; clear it rather than report a stale figure.
         self.gpu_available_gb = None;
         self
+    }
+
+    /// How many GPUs split a unified-memory pool. On a unified-memory cluster
+    /// the RAM figures are cluster-wide totals, so each GPU owns its share.
+    /// On a single machine the one pool backs the GPU in full, including when
+    /// a unified `--profile` is applied to a host with several discrete GPUs.
+    fn unified_pool_gpus(&self) -> f64 {
+        if self.cluster_mode {
+            self.gpu_count.max(1) as f64
+        } else {
+            1.0
+        }
     }
 
     /// Override total and available system RAM with a user-specified value (in GB).
@@ -2222,11 +2895,12 @@ impl SystemSpecs {
         // simulated one; clear it rather than report a stale figure.
         self.gpu_available_gb = None;
         if self.unified_memory {
-            self.gpu_vram_gb = Some(ram_gb);
+            let per_gpu = ram_gb / self.unified_pool_gpus();
+            self.gpu_vram_gb = Some(per_gpu);
             self.total_gpu_vram_gb = Some(ram_gb);
             for gpu in &mut self.gpus {
                 if gpu.unified_memory {
-                    gpu.vram_gb = Some(ram_gb);
+                    gpu.vram_gb = Some(per_gpu);
                 }
             }
         }
@@ -2239,12 +2913,93 @@ impl SystemSpecs {
         self
     }
 
+    /// Limit every detected GPU to `percent` of its detected VRAM.
+    /// This is used by the `--memory-percent` CLI flag. One factor applied to
+    /// every card scales the pooled total by the same amount. Unlike
+    /// [`Self::with_gpu_memory_override`] this still describes the real host,
+    /// so free-VRAM readings are kept, capped at the reduced capacity.
+    pub fn with_gpu_memory_percent(mut self, percent: f64) -> Self {
+        let factor = percent / 100.0;
+        for gpu in &mut self.gpus {
+            gpu.vram_gb = gpu.vram_gb.map(|vram| vram * factor);
+            if let (Some(free), Some(vram)) = (gpu.free_vram_gb.as_mut(), gpu.vram_gb) {
+                for card in &mut gpu.free_vram_per_card_gb {
+                    *card = card.min(vram);
+                }
+                *free = if gpu.free_vram_per_card_gb.is_empty() {
+                    free.min(vram * gpu.count.max(1) as f64)
+                } else {
+                    gpu.free_vram_per_card_gb.iter().sum()
+                };
+            }
+        }
+        self.gpu_vram_gb = self.gpu_vram_gb.map(|vram| vram * factor);
+        self.total_gpu_vram_gb = self.total_gpu_vram_gb.map(|vram| vram * factor);
+        if !self.unified_memory {
+            self.gpu_available_gb = pooled_free_vram_gb(&self.gpus);
+        } else if let (Some(available), Some(total)) =
+            (self.gpu_available_gb.as_mut(), self.total_gpu_vram_gb)
+        {
+            *available = available.min(total);
+        }
+        self
+    }
+
+    /// Limit system RAM to `percent` of the detected total.
+    /// This is used by the `--ram-percent` CLI flag. Available RAM is kept as
+    /// detected, capped at the reduced total. On unified-memory systems the
+    /// GPU shares that pool, so its VRAM is capped the same way.
+    pub fn with_ram_percent(mut self, percent: f64) -> Self {
+        self.total_ram_gb *= percent / 100.0;
+        self.available_ram_gb = self.available_ram_gb.min(self.total_ram_gb);
+        if self.unified_memory {
+            let pool = self.total_ram_gb;
+            let share = pool / self.unified_pool_gpus();
+            let cap = |value: Option<f64>, limit: f64| value.map(|gb| gb.min(limit));
+            self.gpu_vram_gb = cap(self.gpu_vram_gb, share);
+            self.total_gpu_vram_gb = cap(self.total_gpu_vram_gb, pool);
+            self.gpu_available_gb = cap(self.gpu_available_gb, pool);
+            for gpu in &mut self.gpus {
+                if gpu.unified_memory {
+                    gpu.vram_gb = cap(gpu.vram_gb, share);
+                }
+            }
+        }
+        self
+    }
+
+    /// Apply a hardware profile's memory capacity (see [`crate::hwprofile`]).
+    ///
+    /// `unified_memory` is set before the RAM override so that a unified
+    /// profile makes VRAM track `total_ram_gb` — the two describe one pool, and
+    /// a profile that disagreed with itself would score models against a
+    /// machine that cannot exist.
+    ///
+    /// A unified profile applied to a host with no detected GPU synthesizes
+    /// one, exactly as `--memory` does: without it every model would fall to
+    /// the CPU-only path and the profile could never reproduce the machine it
+    /// names. Profiles carry no VRAM figure of their own, so a non-unified
+    /// profile leaves the detected VRAM alone.
+    pub fn with_profile_capacity(mut self, total_ram_gb: f64, unified_memory: bool) -> Self {
+        if unified_memory && self.gpus.is_empty() {
+            self = self.with_gpu_memory_override(total_ram_gb);
+        }
+        self.unified_memory = unified_memory;
+        for gpu in &mut self.gpus {
+            gpu.unified_memory = unified_memory;
+        }
+        self.with_ram_override(total_ram_gb)
+    }
+
     pub fn display(&self) {
         println!("\n=== System Specifications ===");
         println!("CPU: {} ({} cores)", self.cpu_name, self.total_cpu_cores);
         println!("Total RAM: {:.2} GB", self.total_ram_gb);
         println!("Available RAM: {:.2} GB", self.available_ram_gb);
-        if let Some(bw) = measured_ram_bandwidth_gbps() {
+        // The measurement is of this machine, which is not a cluster node.
+        if !self.cluster_mode
+            && let Some(bw) = measured_ram_bandwidth_gbps()
+        {
             println!("RAM Bandwidth: ~{bw:.0} GB/s (measured)");
         }
         println!("Backend: {}", self.backend.label());
@@ -2270,25 +3025,31 @@ impl SystemSpecs {
                         )
                     );
                 } else {
+                    let free = gpu
+                        .free_vram_gb
+                        .map(|free| format!(", {free:.2} GB free"))
+                        .unwrap_or_default();
                     match gpu.vram_gb {
                         Some(vram) if vram > 0.0 => {
                             if gpu.count > 1 {
                                 let total_vram = vram * gpu.count as f64;
                                 println!(
-                                    "{}{} x{} ({:.2} GB VRAM each = {:.0} GB total, {})",
+                                    "{}{} x{} ({:.2} GB VRAM each = {:.0} GB total{}, {})",
                                     prefix,
                                     gpu.name,
                                     gpu.count,
                                     vram,
                                     total_vram,
+                                    free,
                                     gpu.backend.label()
                                 );
                             } else {
                                 println!(
-                                    "{}{} ({:.2} GB VRAM, {})",
+                                    "{}{} ({:.2} GB VRAM{}, {})",
                                     prefix,
                                     gpu.name,
                                     vram,
+                                    free,
                                     gpu.backend.label()
                                 );
                             }
@@ -2307,10 +3068,95 @@ impl SystemSpecs {
                         ),
                     }
                 }
+                for link in &gpu.pcie_links {
+                    let which = match (gpu.pcie_links.len() > 1, link.index) {
+                        (true, Some(index)) => format!(" (GPU {index})"),
+                        _ => String::new(),
+                    };
+                    let idle = match (link.generation, link.max_generation) {
+                        (Some(g), Some(max)) if g < max => ", the generation rises under load",
+                        _ => "",
+                    };
+                    println!("  PCIe{which}: {link}{idle}");
+                }
             }
         }
         println!();
     }
+
+    /// One line per card whose PCIe link has fewer lanes than the card
+    /// supports, for `llmfit doctor`.
+    pub fn narrowed_pcie_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for gpu in &self.gpus {
+            for link in &gpu.pcie_links {
+                if let (true, Some(width), Some(max)) =
+                    (link.is_narrowed(), link.width, link.max_width)
+                {
+                    let which = match (gpu.pcie_links.len() > 1, link.index) {
+                        (true, Some(index)) => format!("{} (GPU {index})", gpu.name),
+                        _ => gpu.name.clone(),
+                    };
+                    let gpu_name = gpu.name.to_ascii_lowercase();
+                    if gpu_name.contains("amd") || gpu_name.contains("radeon") {
+                        warnings.push(format!(
+                            "{which} reports PCIe x{width}; the card supports x{max}. \
+                             AMD links can drop at idle; re-check under load before drawing conclusions about slot wiring."
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "{which} runs at PCIe x{width}; the card supports x{max}. \
+                             Expected in laptops, eGPU enclosures and slots wired for fewer lanes."
+                        ));
+                    }
+                }
+            }
+        }
+        warnings
+    }
+}
+
+/// A sysfs PCI root bus directory name, `pci<domain>:<bus>` (`pci0000:00`;
+/// VMD domains have five hex digits).
+fn is_sysfs_pci_root_bus(name: &str) -> bool {
+    name.strip_prefix("pci")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(domain, bus)| is_pci_domain(domain) && is_hex_of_len(bus, 2))
+}
+
+/// A sysfs PCI device directory name, `<domain>:<bus>:<device>.<function>`
+/// (`0000:03:00.0`).
+fn is_sysfs_pci_address(name: &str) -> bool {
+    let Some((address, function)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let parts: Vec<&str> = address.split(':').collect();
+    matches!(parts.as_slice(), [domain, bus, device]
+        if is_pci_domain(domain) && is_hex_of_len(bus, 2) && is_hex_of_len(device, 2))
+        && is_hex_of_len(function, 1)
+}
+
+fn is_pci_domain(part: &str) -> bool {
+    part.len() >= 4 && part.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_hex_of_len(part: &str, len: usize) -> bool {
+    part.len() == len && part.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// `nvidia-smi --query-gpu` fields for [`PcieLink`]. The name goes last
+/// because it can contain commas.
+pub const NVIDIA_SMI_PCIE_QUERY: &str = "--query-gpu=index,pcie.link.gen.current,pcie.link.width.current,pcie.link.gen.max,pcie.link.width.max,name";
+
+/// Free VRAM pooled across discrete GPUs, mirroring how `total_gpu_vram_gb`
+/// pools capacity. All-or-nothing: if one card does not report a figure the
+/// sum would understate what is free, so callers get `None` and fall back to
+/// total capacity.
+pub(crate) fn pooled_free_vram_gb(gpus: &[GpuInfo]) -> Option<f64> {
+    if gpus.is_empty() {
+        return None;
+    }
+    gpus.iter().map(|g| g.free_vram_gb).sum()
 }
 
 /// Format the unified-memory GPU line. When the GPU-available figure is known
@@ -2572,9 +3418,18 @@ fn detect_windows_registry_vram() -> Vec<(String, u64)> {
     else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
+    parse_windows_registry_vram_output(&output)
+}
+
+/// Decode the registry VRAM probe's output into `(DriverDesc, bytes)` pairs.
+///
+/// The exit status is deliberately ignored (issue #1180). One access-denied
+/// subkey under the display class records a non-terminating error that
+/// `-ErrorAction SilentlyContinue` hides but `-Command` still turns into exit
+/// code 1, while stdout already holds every readable adapter's size. Empty or
+/// unparseable stdout still yields an empty vector, so a probe that really
+/// failed keeps the existing estimate.
+fn parse_windows_registry_vram_output(output: &std::process::Output) -> Vec<(String, u64)> {
     // Windows PowerShell 5.1 writes stdout in the console OEM codepage, so a
     // single non-ASCII byte in any adapter name (® and ™ do appear in INFs)
     // would make a strict decode discard every entry, not just that line.
@@ -2658,6 +3513,18 @@ fn measure_ram_bandwidth_gbps() -> Option<f64> {
     (2.0..=4000.0).contains(&total).then_some(total)
 }
 
+/// True for a mobile (laptop) SKU.
+///
+/// NVIDIA suffixes these adapters with "Laptop GPU"; earlier generations use
+/// "Max-Q" or "Mobile". The model-number tables in this module describe
+/// desktop cards, and the mobile part that shares a number is a different
+/// piece of silicon: an RTX 5070 Laptop GPU carries a 128-bit bus and 8 GB
+/// against the desktop card's 192-bit and 12 GB. Matching on the number
+/// alone is therefore wrong for every one of them (#919).
+fn is_mobile_gpu_name(lower: &str) -> bool {
+    lower.contains("laptop") || lower.contains("mobile") || lower.contains("max-q")
+}
+
 /// Estimate GPU memory bandwidth in GB/s from the GPU model name.
 ///
 /// Token generation in LLM inference is memory-bandwidth-bound (each token
@@ -2671,10 +3538,21 @@ fn measure_ram_bandwidth_gbps() -> Option<f64> {
 ///  - Google, "Efficiently Scaling Transformer Inference" (arXiv:2211.05102)
 ///  - ggerganov, llama.cpp NVIDIA T4 benchmarks (Discussion #4225)
 ///
-/// Returns `None` when the GPU is not recognized; callers should fall back
-/// to the existing fixed-constant approach.
+/// Returns `None` when the GPU is not recognized, and for mobile SKUs, whose
+/// model number does not identify their memory subsystem; callers should fall
+/// back to the existing fixed-constant approach.
 pub fn gpu_memory_bandwidth_gbps(name: &str) -> Option<f64> {
     let lower = name.to_lowercase();
+
+    // A mobile part shares its model number with a desktop card but not the
+    // memory bus behind it: an RTX 5070 Laptop GPU is 128-bit where the
+    // desktop 5070 is 192-bit, so the chain below would hand back 672 GB/s
+    // for a card that cannot physically exceed ~512. The overestimate runs
+    // to 1.8x on the 30/40/50 mobile lines and propagates into every tok/s
+    // figure. Fall back to the fixed constant instead of guessing (#919).
+    if is_mobile_gpu_name(&lower) {
+        return None;
+    }
 
     // ── NVIDIA Consumer (GeForce) ──────────────────────────────────
     // RTX 50 series (Blackwell)
@@ -3087,7 +3965,110 @@ pub fn quant_min_compute_capability(quantization: &str) -> Option<(u8, u8)> {
         "AWQ-4bit" | "AWQ-8bit" => Some((7, 5)),
         // GPTQ Marlin kernels require Turing+
         "GPTQ-Int4" | "GPTQ-Int8" => Some((7, 5)),
+        // NVFP4 weights load on any part the Marlin FP4 kernel supports
+        // (Turing+). Native FP4 tensor cores need Blackwell; see
+        // `quant_native_min_compute_capability`.
+        "NVFP4" => Some((7, 5)),
+        // Marlin MXFP4 excludes Turing ("Turing does not support Marlin
+        // MXFP4" in the vLLM table), so Ampere is the floor.
+        "MXFP4" => Some((8, 0)),
         _ => None,
+    }
+}
+
+/// Minimum NVIDIA compute capability for a quantization format to run on its
+/// *native* kernels under vLLM. Formats listed here are still loadable on
+/// older parts down to [`quant_min_compute_capability`], but only through a
+/// slower weight-only fallback (Marlin dequantizes FP4 weights into BF16
+/// tensor-core math; FP4 tensor cores arrived with Blackwell, SM 10.0).
+///
+/// Returns `None` for formats whose only kernel is their native one, so
+/// "meets the minimum" already means "runs natively".
+pub fn quant_native_min_compute_capability(quantization: &str) -> Option<(u8, u8)> {
+    match quantization {
+        "NVFP4" | "MXFP4" => Some((10, 0)),
+        _ => None,
+    }
+}
+
+/// How well a GPU can execute a quantization format's kernels under vLLM.
+///
+/// Fitting in memory is necessary but not sufficient: a repo can fit a 3080 Ti
+/// and still need Blackwell FP4 tensor cores to run the way its author
+/// intended (issue #1084).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantKernelSupport {
+    /// The format's own kernels run on this GPU.
+    Native,
+    /// The weights load, but through a slower dequantizing fallback kernel.
+    Fallback,
+    /// No kernel on this GPU can execute the format.
+    Unsupported,
+    /// The GPU or format has no known restriction in this backend.
+    Unknown,
+}
+
+impl QuantKernelSupport {
+    pub fn code(self) -> &'static str {
+        match self {
+            QuantKernelSupport::Native => "native",
+            QuantKernelSupport::Fallback => "fallback",
+            QuantKernelSupport::Unsupported => "unsupported",
+            QuantKernelSupport::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classify how `quantization` runs on the GPU named `gpu_name`.
+///
+/// `quantization` should be the format that actually governs the kernels,
+/// not necessarily the catalog field: a repo named `...-NVFP4-AWQ-...` is
+/// NVFP4 whatever its `quantization_config` says. Callers resolve that with
+/// [`effective_kernel_format`].
+pub fn quant_kernel_support(quantization: &str, gpu_name: &str) -> QuantKernelSupport {
+    let Some(min_cc) = quant_min_compute_capability(quantization) else {
+        return QuantKernelSupport::Unknown;
+    };
+    let Some(gpu_cc) = gpu_compute_capability(gpu_name) else {
+        return QuantKernelSupport::Unknown;
+    };
+    if gpu_cc < min_cc {
+        return QuantKernelSupport::Unsupported;
+    }
+    match quant_native_min_compute_capability(quantization) {
+        Some(native_cc) if gpu_cc < native_cc => QuantKernelSupport::Fallback,
+        _ => QuantKernelSupport::Native,
+    }
+}
+
+/// The quantization format whose kernels a pre-quantized repo needs, given
+/// its catalog quantization string and repo name. A name that declares
+/// NVFP4/MXFP4 wins over a catalog label such as `AWQ-4bit`: the AWQ tag
+/// describes how the calibration was done, the FP4 tag describes the tensor
+/// format the GPU has to execute (issue #1084).
+pub fn effective_kernel_format<'a>(quantization: &'a str, model_name: &str) -> &'a str {
+    let lower = model_name.to_lowercase();
+    if lower.contains("nvfp4") {
+        "NVFP4"
+    } else if lower.contains("mxfp4") {
+        "MXFP4"
+    } else {
+        quantization
+    }
+}
+
+/// Human-readable architecture name for a compute capability, for notes.
+pub fn compute_capability_label(cc: (u8, u8)) -> &'static str {
+    match cc {
+        (10, _) | (12, _) => "Blackwell",
+        (9, _) => "Hopper",
+        (8, 9) => "Ada Lovelace",
+        (8, _) => "Ampere",
+        (7, 5) => "Turing",
+        (7, _) => "Volta",
+        (6, _) => "Pascal",
+        _ => "an older generation",
     }
 }
 
@@ -3123,6 +4104,13 @@ fn is_nvidia_unified_memory_gpu(name: &str) -> bool {
 /// Used when nvidia-smi or other tools report 0 VRAM.
 fn estimate_vram_from_name(name: &str) -> f64 {
     let lower = name.to_lowercase();
+    // Same trap as in `gpu_memory_bandwidth_gbps`: the table below is keyed
+    // on the model number, which a mobile part shares with a desktop card
+    // that has a different memory configuration (RTX 5070: 12 GB desktop,
+    // 8 GB laptop). Skip it and take the generic per-family estimate (#919).
+    if is_mobile_gpu_name(&lower) {
+        return estimate_vram_generic(&lower);
+    }
     // NVIDIA RTX 50 series
     if lower.contains("5090") {
         return 32.0;
@@ -3326,6 +4314,14 @@ fn estimate_vram_from_name(name: &str) -> f64 {
         return 8.0;
     }
 
+    estimate_vram_generic(&lower)
+}
+
+/// VRAM estimate that does not depend on the model number: the integrated-GPU
+/// carve-out and the per-family defaults. Used for GPUs missing from the table
+/// above, and for mobile SKUs, where a model-number match would describe the
+/// desktop card instead.
+fn estimate_vram_generic(lower: &str) -> f64 {
     // Integrated GPUs (APU iGPUs) — must check before generic fallbacks
     // APU names like "AMD Radeon(TM) Graphics" or "Radeon Graphics" without
     // a discrete model number (RX/HD/R5/R7/R9) have very limited dedicated VRAM.
@@ -3357,7 +4353,236 @@ fn estimate_vram_from_name(name: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::SystemSpecs;
+    use super::{AmdSysfsCard, GpuBackend, GpuInfo, PcieLink, SystemSpecs, pooled_free_vram_gb};
+
+    #[test]
+    fn cpu_and_memory_detection_does_not_collect_processes() {
+        let sys = SystemSpecs::detect_cpu_and_memory();
+
+        assert!(sys.processes().is_empty());
+        if sysinfo::IS_SUPPORTED_SYSTEM {
+            assert!(!sys.cpus().is_empty());
+            assert!(sys.total_memory() > 0);
+            assert!(sys.available_memory() <= sys.total_memory());
+        }
+    }
+
+    fn amd_card(name: &str, vram_gb: Option<f64>) -> AmdSysfsCard {
+        AmdSysfsCard {
+            name: name.to_string(),
+            vram_gb,
+            free_vram_gb: None,
+            pcie_link: None,
+        }
+    }
+
+    // #835: the 3090 from the report, 23010 MiB held by a vLLM engine.
+    #[test]
+    fn nvidia_smi_extended_reads_memory_free() {
+        let gpus =
+            SystemSpecs::parse_nvidia_smi_extended("None, 24576, 1112, NVIDIA GeForce RTX 3090\n");
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].vram_gb, Some(24.0));
+        let free = gpus[0].free_vram_gb.expect("memory.free");
+        assert!((free - 1112.0 / 1024.0).abs() < 1e-9, "{free}");
+    }
+
+    // Captured from an RTX 3070 Laptop GPU, idle: Gen1 of Gen4, x4 of x16.
+    #[test]
+    fn nvidia_smi_pcie_links_are_parsed_per_card() {
+        let links = SystemSpecs::parse_nvidia_smi_pcie(
+            "0, 1, 4, 4, 16, NVIDIA GeForce RTX 3070 Laptop GPU\n\
+             1, 4, 16, 4, 16, NVIDIA GeForce RTX 4090\n\
+             2, [N/A], 8, [N/A], 16, NVIDIA GeForce RTX 4090\n\
+             3, 3, 16, 3, 16, Tesla V100-PCIE-32GB, rev 2\n\
+             4, [N/A], [N/A], [N/A], [N/A], NVIDIA GB10\n\
+             5, [Not Supported], [Not Supported], [Not Supported], [Not Supported], NVIDIA GB10\n",
+        );
+        assert_eq!(
+            links["NVIDIA GeForce RTX 3070 Laptop GPU"],
+            vec![PcieLink {
+                index: Some(0),
+                generation: Some(1),
+                width: Some(4),
+                max_generation: Some(4),
+                max_width: Some(16),
+            }]
+        );
+        let rtx4090 = &links["NVIDIA GeForce RTX 4090"];
+        assert_eq!(rtx4090.len(), 2);
+        assert_eq!(rtx4090[1].index, Some(2));
+        assert_eq!(rtx4090[1].generation, None);
+        assert_eq!(rtx4090[1].width, Some(8));
+        assert!(links.contains_key("Tesla V100-PCIE-32GB, rev 2"));
+        // No width at all (Jetson, Grace C2C, some VMs): no link.
+        assert!(!links.contains_key("NVIDIA GB10"));
+    }
+
+    #[test]
+    fn nvidia_pcie_links_attach_only_when_every_card_reported() {
+        let mut gpus = SystemSpecs::parse_nvidia_smi_extended(
+            "None, 24576, 20480, NVIDIA GeForce RTX 4090\n\
+             None, 24576, 4096, NVIDIA GeForce RTX 4090\n\
+             None, 8192, 8000, NVIDIA GeForce RTX 3070 Laptop GPU\n\
+             None, 32768, 30000, Tesla V100-PCIE-32GB, rev 2\n\
+             None, 16384, 16000, NVIDIA RTX A4000\n",
+        );
+        SystemSpecs::apply_nvidia_pcie_links(
+            &mut gpus,
+            "0, 4, 16, 4, 16, NVIDIA GeForce RTX 4090\n\
+             2, 1, 4, 4, 16, NVIDIA GeForce RTX 3070 Laptop GPU\n\
+             3, 3, 16, 3, 16, Tesla V100-PCIE-32GB, rev 2\n\
+             4, 4, 16, 4, 16, NVIDIA RTX A4000\n\
+             5, 4, 16, 4, 16, NVIDIA RTX A4000\n",
+        );
+        let by_name = |name: &str| gpus.iter().find(|g| g.name == name).unwrap();
+        // One line for two 4090s: which card it belongs to is unknown.
+        assert!(by_name("NVIDIA GeForce RTX 4090").pcie_links.is_empty());
+        // Two lines for one A4000: same.
+        assert!(by_name("NVIDIA RTX A4000").pcie_links.is_empty());
+        assert_eq!(
+            by_name("NVIDIA GeForce RTX 3070 Laptop GPU")
+                .pcie_links
+                .len(),
+            1
+        );
+        assert_eq!(by_name("Tesla V100-PCIE-32GB, rev 2").pcie_links.len(), 1);
+    }
+
+    #[test]
+    fn pcie_link_narrowed_by_width_only() {
+        let link = |generation, width| PcieLink {
+            index: Some(0),
+            generation: Some(generation),
+            width: Some(width),
+            max_generation: Some(4),
+            max_width: Some(16),
+        };
+        assert!(link(4, 4).is_narrowed());
+        // Gen1 at idle is power saving, not a narrow link.
+        assert!(!link(1, 16).is_narrowed());
+        assert!(
+            !PcieLink {
+                width: None,
+                ..link(4, 4)
+            }
+            .is_narrowed()
+        );
+        assert_eq!(link(1, 4).to_string(), "Gen1 x4 (max Gen4 x16)");
+        assert_eq!(
+            PcieLink {
+                generation: None,
+                ..link(1, 4)
+            }
+            .to_string(),
+            "Gen? x4 (max Gen4 x16)"
+        );
+    }
+
+    #[test]
+    fn doctor_warns_about_each_narrowed_card() {
+        let mut gpus = SystemSpecs::parse_nvidia_smi_extended(
+            "None, 24576, 20480, NVIDIA GeForce RTX 4090\n\
+             None, 24576, 4096, NVIDIA GeForce RTX 4090\n",
+        );
+        SystemSpecs::apply_nvidia_pcie_links(
+            &mut gpus,
+            "0, 1, 16, 4, 16, NVIDIA GeForce RTX 4090\n2, 4, 4, 4, 16, NVIDIA GeForce RTX 4090\n",
+        );
+        let specs = SystemSpecs {
+            gpus,
+            ..make_specs_no_gpu()
+        };
+        assert_eq!(
+            specs.narrowed_pcie_warnings(),
+            vec![
+                "NVIDIA GeForce RTX 4090 (GPU 2) runs at PCIe x4; the card supports x16. \
+                 Expected in laptops, eGPU enclosures and slots wired for fewer lanes."
+            ]
+        );
+    }
+
+    // Same-model cards are grouped, so free VRAM is summed across them.
+    #[test]
+    fn nvidia_smi_extended_sums_free_across_grouped_cards() {
+        let gpus = SystemSpecs::parse_nvidia_smi_extended(
+            "None, 24576, 20480, NVIDIA GeForce RTX 4090\nNone, 24576, 4096, NVIDIA GeForce RTX 4090\n",
+        );
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].count, 2);
+        assert_eq!(gpus[0].free_vram_gb, Some(24.0));
+        assert_eq!(gpus[0].free_vram_per_card_gb, vec![20.0, 4.0]);
+    }
+
+    // One card without a reading makes the group's sum meaningless.
+    #[test]
+    fn nvidia_smi_extended_partial_free_is_unknown() {
+        let gpus = SystemSpecs::parse_nvidia_smi_extended(
+            "None, 24576, 20480, NVIDIA GeForce RTX 4090\nNone, 24576, [N/A], NVIDIA GeForce RTX 4090\n",
+        );
+        assert_eq!(gpus[0].count, 2);
+        assert_eq!(gpus[0].free_vram_gb, None);
+        assert!(gpus[0].free_vram_per_card_gb.is_empty());
+    }
+
+    // Output captured before memory.free was queried still parses, and a
+    // unified-memory part never reports free VRAM (its pool is system RAM).
+    #[test]
+    fn nvidia_smi_extended_accepts_legacy_columns_and_unified_parts() {
+        let legacy =
+            SystemSpecs::parse_nvidia_smi_extended("None, 24576, NVIDIA GeForce RTX 3090\n");
+        assert_eq!(legacy[0].name, "NVIDIA GeForce RTX 3090");
+        assert_eq!(legacy[0].vram_gb, Some(24.0));
+        assert_eq!(legacy[0].free_vram_gb, None);
+
+        let unified = SystemSpecs::parse_nvidia_smi_extended("ATS, [N/A], [N/A], NVIDIA GB10\n");
+        assert_eq!(unified[0].name, "NVIDIA GB10");
+        assert!(unified[0].unified_memory);
+        assert_eq!(unified[0].free_vram_gb, None);
+    }
+
+    #[test]
+    fn amd_sysfs_groups_sum_free_vram() {
+        let card = |free| AmdSysfsCard {
+            name: "AMD Radeon AI PRO R9700".to_string(),
+            vram_gb: Some(32.0),
+            free_vram_gb: free,
+            pcie_link: None,
+        };
+        let both =
+            SystemSpecs::group_and_filter_amd_sysfs_cards(vec![card(Some(30.0)), card(Some(4.0))]);
+        assert_eq!(both[0].count, 2);
+        assert_eq!(both[0].free_vram_gb, Some(34.0));
+        assert_eq!(both[0].free_vram_per_card_gb, vec![30.0, 4.0]);
+        let partial =
+            SystemSpecs::group_and_filter_amd_sysfs_cards(vec![card(Some(30.0)), card(None)]);
+        assert_eq!(partial[0].free_vram_gb, None);
+        assert!(partial[0].free_vram_per_card_gb.is_empty());
+    }
+
+    // Mixed vendors pool like totals do; one silent card means no figure.
+    #[test]
+    fn pooled_free_vram_is_all_or_nothing() {
+        let gpu = |name: &str, free| GpuInfo {
+            name: name.to_string(),
+            vram_gb: Some(16.0),
+            backend: GpuBackend::Vulkan,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: free,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        };
+        assert_eq!(pooled_free_vram_gb(&[]), None);
+        assert_eq!(
+            pooled_free_vram_gb(&[gpu("RX 7900 XT", Some(3.9)), gpu("RTX 2080", Some(7.8))]),
+            Some(3.9 + 7.8)
+        );
+        assert_eq!(
+            pooled_free_vram_gb(&[gpu("RX 7900 XT", Some(3.9)), gpu("Arc A770", None)]),
+            None
+        );
+    }
 
     // Regression for #303 (wezm): Granite Ridge iGPU ("Radeon Graphics",
     // 2 GB UMA carve-out) enumerated alongside an RX 9060 XT. The iGPU must
@@ -3365,8 +4590,8 @@ mod tests {
     #[test]
     fn test_amd_sysfs_igpu_filtered_when_discrete_present() {
         let gpus = SystemSpecs::group_and_filter_amd_sysfs_cards(vec![
-            ("Radeon Graphics".to_string(), Some(2.0)),
-            ("Radeon RX 9060 XT".to_string(), Some(16.0)),
+            amd_card("Radeon Graphics", Some(2.0)),
+            amd_card("Radeon RX 9060 XT", Some(16.0)),
         ]);
         assert_eq!(gpus.len(), 1);
         assert_eq!(gpus[0].name, "Radeon RX 9060 XT");
@@ -3380,8 +4605,8 @@ mod tests {
     #[test]
     fn test_amd_sysfs_vramless_discrete_card_kept() {
         let gpus = SystemSpecs::group_and_filter_amd_sysfs_cards(vec![
-            ("Radeon RX 7900 XTX".to_string(), Some(24.0)),
-            ("Radeon Pro W7800X Duo".to_string(), None),
+            amd_card("Radeon RX 7900 XTX", Some(24.0)),
+            amd_card("Radeon Pro W7800X Duo", None),
         ]);
         assert_eq!(gpus.len(), 2, "VRAM-less discrete card was dropped");
     }
@@ -3389,8 +4614,8 @@ mod tests {
     // Without any discrete card, the iGPU must survive the filter.
     #[test]
     fn test_amd_sysfs_igpu_kept_when_alone() {
-        let gpus = SystemSpecs::group_and_filter_amd_sysfs_cards(vec![(
-            "Radeon Graphics".to_string(),
+        let gpus = SystemSpecs::group_and_filter_amd_sysfs_cards(vec![amd_card(
+            "Radeon Graphics",
             Some(2.0),
         )]);
         assert_eq!(gpus.len(), 1);
@@ -3407,6 +4632,633 @@ mod tests {
         );
     }
 
+    // -- Fixture-backed AMD sysfs scanner tests (#880) ------------------------
+
+    fn sysfs_fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("hardware")
+            .join("sysfs")
+            .join(name)
+    }
+
+    // The mixed fixture has card0 (1 GiB iGPU), card1 (24 GiB dGPU), and
+    // card2 (NVIDIA vendor 0x10de). The scanner must skip non-AMD cards,
+    // filter the iGPU when a discrete card is present, and return only the
+    // dGPU with its VRAM and card count.
+    #[test]
+    fn amd_sysfs_fixture_filters_igpu_when_discrete_gpu_present() {
+        let root = sysfs_fixture("mixed");
+        let gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root, |card, _| match card {
+            "card0" => Some("AMD Radeon 780M Graphics".to_string()),
+            "card1" => Some("AMD Radeon RX 7900 XTX".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(gpus.len(), 1);
+        let gpu = &gpus[0];
+        assert_eq!(gpu.name, "AMD Radeon RX 7900 XTX");
+        assert_eq!(gpu.vram_gb, Some(24.0));
+        assert_eq!(gpu.count, 1);
+        assert_eq!(gpu.backend, GpuBackend::Vulkan);
+        // mem_info_vram_used holds 16 GiB of the dGPU's 24; the filtered
+        // iGPU's usage must not leak into the figure.
+        assert_eq!(gpu.free_vram_gb, Some(8.0));
+    }
+
+    // When mem_info_vram_total is absent the scanner must not panic and must
+    // leave vram_gb as None (estimate_vram_from_name returns 0.0 for a
+    // generic fixture name).
+    #[test]
+    fn amd_sysfs_fixture_missing_vram_has_defined_fallback() {
+        let root = sysfs_fixture("missing-vram");
+        let gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root, |_, _| {
+            Some("AMD Fixture GPU".to_string())
+        });
+
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "AMD Fixture GPU");
+        assert_eq!(gpus[0].vram_gb, None);
+    }
+
+    // When mem_info_vram_total contains unparseable text the scanner must
+    // not panic and must leave vram_gb as None.
+    #[test]
+    fn amd_sysfs_fixture_malformed_vram_has_defined_fallback() {
+        let root = sysfs_fixture("malformed-vram");
+        let gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root, |_, _| {
+            Some("AMD Fixture GPU".to_string())
+        });
+
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "AMD Fixture GPU");
+        assert_eq!(gpus[0].vram_gb, None);
+    }
+
+    // Each invalid lane-width input is tested independently against a valid
+    // counterpart, so one malformed field cannot mask another rejection rule.
+    #[test]
+    fn amd_sysfs_scanner_rejects_each_invalid_pcie_width_input() {
+        let root = std::env::temp_dir().join(format!(
+            "llmfit-test-amd-pcie-width-cases-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+
+        let cases = [
+            ("valid", Some("4"), Some("16"), true),
+            ("malformed-current", Some("not-a-number"), Some("16"), false),
+            ("malformed-max", Some("4"), Some("not-a-number"), false),
+            ("zero-current", Some("0"), Some("16"), false),
+            ("zero-max", Some("4"), Some("0"), false),
+            ("missing-current", None, Some("16"), false),
+            ("missing-max", Some("4"), None, false),
+            ("overflow-current", Some("256"), Some("16"), false),
+            ("overflow-max", Some("4"), Some("256"), false),
+        ];
+
+        let mut observed = Vec::new();
+        for (case_name, current, max, _) in cases {
+            let device = root.join(case_name).join("card0/device");
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("vendor"), "0x1002").unwrap();
+            std::fs::write(device.join("mem_info_vram_total"), "17179869184").unwrap();
+            if let Some(value) = current {
+                std::fs::write(device.join("current_link_width"), value).unwrap();
+            }
+            if let Some(value) = max {
+                std::fs::write(device.join("max_link_width"), value).unwrap();
+            }
+
+            let case_root = root.join(case_name);
+            let gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&case_root, |_, _| {
+                Some("AMD Radeon RX 7900 XT".to_string())
+            });
+            observed.push((
+                case_name,
+                gpus.len(),
+                gpus.into_iter()
+                    .flat_map(|gpu| {
+                        gpu.pcie_links
+                            .into_iter()
+                            .map(|link| (link.width, link.max_width))
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+
+        for ((case_name, _, _, expected_valid), (observed_name, gpu_count, links)) in
+            cases.into_iter().zip(observed)
+        {
+            assert_eq!(observed_name, case_name);
+            assert_eq!(gpu_count, 1, "{case_name}");
+            if expected_valid {
+                assert_eq!(links, vec![(Some(4), Some(16))], "{case_name}");
+            } else {
+                assert!(links.is_empty(), "{case_name}: {links:?}");
+            }
+        }
+    }
+
+    // The AMD sysfs fallback must carry measured lane widths through card
+    // scanning and same-model grouping. Width-only data must not invent PCIe
+    // generations, and the existing doctor diagnostic must see the x4 link.
+    #[test]
+    fn amd_sysfs_fixture_preserves_complete_pcie_widths_and_warning() {
+        let root = sysfs_fixture("amd-pcie-widths");
+        let gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root, |card, _| match card {
+            "card0" | "card1" => Some("AMD Radeon RX 7900 XT".to_string()),
+            "card2" | "card3" => Some("AMD Radeon RX 7800 XT".to_string()),
+            "card6" | "card7" => Some("AMD Radeon RX 7600 XT".to_string()),
+            "card4" => Some("AMD Radeon Graphics".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(gpus.len(), 3, "iGPU and non-AMD cards must be filtered");
+        let complete = gpus
+            .iter()
+            .find(|gpu| gpu.name == "AMD Radeon RX 7900 XT")
+            .expect("complete AMD group");
+        assert_eq!(complete.count, 2);
+        let mut widths: Vec<_> = complete
+            .pcie_links
+            .iter()
+            .map(|link| {
+                (
+                    link.width,
+                    link.max_width,
+                    link.generation,
+                    link.max_generation,
+                )
+            })
+            .collect();
+        widths.sort_unstable();
+        assert_eq!(
+            widths,
+            vec![
+                (Some(4), Some(16), None, None),
+                (Some(16), Some(16), None, None)
+            ]
+        );
+
+        let serialized = serde_json::to_value(complete).expect("GPU serializes");
+        let mut serialized_widths: Vec<_> = serialized["pcie_links"]
+            .as_array()
+            .expect("serialized PCIe links")
+            .iter()
+            .map(|link| (link["width"].as_u64(), link["max_width"].as_u64()))
+            .collect();
+        serialized_widths.sort_unstable();
+        assert_eq!(
+            serialized_widths,
+            vec![(Some(4), Some(16)), (Some(16), Some(16))]
+        );
+
+        let specs = SystemSpecs {
+            gpus,
+            ..make_specs_no_gpu()
+        };
+        let warnings = specs.narrowed_pcie_warnings();
+        assert_eq!(
+            warnings,
+            vec![
+                "AMD Radeon RX 7900 XT reports PCIe x4; the card supports x16. \
+                 AMD links can drop at idle; re-check under load before drawing conclusions about slot wiring."
+            ]
+        );
+    }
+
+    #[test]
+    fn narrowed_pcie_warnings_keep_non_amd_vulkan_wording() {
+        let specs = SystemSpecs {
+            gpus: vec![GpuInfo {
+                name: "Intel Arc A770".to_string(),
+                vram_gb: Some(16.0),
+                backend: GpuBackend::Vulkan,
+                count: 1,
+                unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: vec![PcieLink {
+                    index: None,
+                    generation: Some(4),
+                    width: Some(8),
+                    max_generation: Some(4),
+                    max_width: Some(16),
+                }],
+            }],
+            ..make_specs_no_gpu()
+        };
+
+        assert_eq!(
+            specs.narrowed_pcie_warnings(),
+            vec![
+                "Intel Arc A770 runs at PCIe x8; the card supports x16. \
+                 Expected in laptops, eGPU enclosures and slots wired for fewer lanes."
+            ]
+        );
+    }
+
+    // A same-model group is complete only when every card has valid widths.
+    // Missing, malformed and zero sysfs fields must leave the group without a
+    // topology instead of fabricating a complete link list from one card.
+    #[test]
+    fn amd_sysfs_fixture_rejects_partial_malformed_and_zero_width_groups() {
+        let root = sysfs_fixture("amd-pcie-widths");
+        let gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root, |card, _| match card {
+            "card0" | "card1" => Some("AMD Radeon RX 7900 XT".to_string()),
+            "card2" | "card3" => Some("AMD Radeon RX 7800 XT".to_string()),
+            "card6" | "card7" => Some("AMD Radeon RX 7600 XT".to_string()),
+            "card4" => Some("AMD Radeon Graphics".to_string()),
+            _ => None,
+        });
+
+        let partial = gpus
+            .iter()
+            .find(|gpu| gpu.name == "AMD Radeon RX 7800 XT")
+            .expect("partial AMD group");
+        assert_eq!(partial.count, 2);
+        assert!(partial.pcie_links.is_empty());
+
+        let missing = gpus
+            .iter()
+            .find(|gpu| gpu.name == "AMD Radeon RX 7600 XT")
+            .expect("missing-width AMD group");
+        assert_eq!(missing.count, 2);
+        assert!(missing.pcie_links.is_empty());
+    }
+
+    /// A fresh directory for a sysfs tree built at test time. PCI names
+    /// contain `:`, which Windows does not allow in file names, so these trees
+    /// can't be committed fixtures.
+    #[cfg(unix)]
+    fn pcie_tree_root(test: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "llmfit-test-{test}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Sysfs directory names from the root bus down to the GPU, each with its
+    /// `(current_link_width, max_link_width)` when it has one.
+    #[cfg(unix)]
+    type PcieTreePath<'a> = [(&'a str, Option<(&'a str, &'a str)>)];
+
+    /// Lay out `devices/<path...>` the way sysfs does, with each device's
+    /// `(current_link_width, max_link_width)`, and return the last device.
+    #[cfg(unix)]
+    fn pcie_tree_devices(root: &std::path::Path, path: &PcieTreePath<'_>) -> std::path::PathBuf {
+        let mut dir = root.join("devices");
+        for (name, widths) in path {
+            dir = dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some((current, max)) = widths {
+                std::fs::write(dir.join("current_link_width"), current).unwrap();
+                std::fs::write(dir.join("max_link_width"), max).unwrap();
+            }
+        }
+        dir
+    }
+
+    /// Lay out one AMD card the way sysfs does: the devices of `path`, the GPU
+    /// last, and `drm/<card>/device` as a symlink to the GPU.
+    #[cfg(unix)]
+    fn pcie_tree_card(root: &std::path::Path, card: &str, path: &PcieTreePath<'_>) {
+        let dir = pcie_tree_devices(root, path);
+        std::fs::write(dir.join("vendor"), "0x1002").unwrap();
+        std::fs::write(dir.join("mem_info_vram_total"), "25753026560").unwrap();
+        let card_dir = root.join("drm").join(card);
+        std::fs::create_dir_all(&card_dir).unwrap();
+        std::os::unix::fs::symlink(&dir, card_dir.join("device")).unwrap();
+    }
+
+    /// The (width, max width) pairs of every card, sorted.
+    #[cfg(unix)]
+    fn pcie_widths(gpus: &[GpuInfo]) -> Vec<(Option<u8>, Option<u8>)> {
+        let mut widths: Vec<_> = gpus
+            .iter()
+            .flat_map(|gpu| gpu.pcie_links.iter().map(|l| (l.width, l.max_width)))
+            .collect();
+        widths.sort_unstable();
+        widths
+    }
+
+    // Four Navi 31 cards behind their on-card switch (root port, upstream
+    // port, downstream port, GPU) in slots wired x4, x16, x16 and x8. The GPU
+    // reads 16/16 on every card; the slot link is on the upstream port.
+    #[cfg(unix)]
+    #[test]
+    fn amd_sysfs_reads_slot_link_above_on_card_switch() {
+        let root = pcie_tree_root("amd-pcie-on-card-switch");
+        let full = Some(("16", "16"));
+        // (card, root bus, root port, lanes wired to the slot, card's first bus)
+        for (card, bus, root_port, slot, base) in [
+            ("card0", "pci0000:00", "0000:00:1b.4", "4", 0x02),
+            ("card1", "pci0000:16", "0000:16:00.0", "16", 0x17),
+            ("card2", "pci0000:64", "0000:64:00.0", "16", 0x65),
+            ("card3", "pci0000:b2", "0000:b2:00.0", "8", 0xb3),
+        ] {
+            let upstream = format!("0000:{base:02x}:00.0");
+            let downstream = format!("0000:{:02x}:00.0", base + 1);
+            let gpu = format!("0000:{:02x}:00.0", base + 2);
+            pcie_tree_card(
+                &root,
+                card,
+                &[
+                    (bus, None),
+                    (root_port, Some((slot, slot))),
+                    (upstream.as_str(), Some((slot, "16"))),
+                    (downstream.as_str(), full),
+                    (gpu.as_str(), full),
+                ],
+            );
+        }
+
+        let gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root.join("drm"), |_, _| {
+            Some("AMD Radeon RX 7900 XTX".to_string())
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].count, 4);
+        assert_eq!(
+            pcie_widths(&gpus),
+            vec![
+                (Some(4), Some(16)),
+                (Some(8), Some(16)),
+                (Some(16), Some(16)),
+                (Some(16), Some(16)),
+            ]
+        );
+    }
+
+    // `llmfit doctor` prints `narrowed_pcie_warnings`. A card behind an
+    // on-card switch in a slot wired x4 used to read x16 of x16 from the GPU
+    // and gave no warning.
+    #[cfg(unix)]
+    #[test]
+    fn doctor_warns_on_narrowed_slot_behind_on_card_switch() {
+        let root = pcie_tree_root("amd-pcie-doctor-warning");
+        pcie_tree_card(
+            &root,
+            "card0",
+            &[
+                ("pci0000:00", None),
+                ("0000:00:1b.4", Some(("4", "4"))),
+                ("0000:02:00.0", Some(("4", "16"))),
+                ("0000:03:00.0", Some(("16", "16"))),
+                ("0000:04:00.0", Some(("16", "16"))),
+            ],
+        );
+
+        let gpus = SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&root.join("drm"), |_, _| {
+            Some("AMD Radeon RX 7900 XTX".to_string())
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let specs = SystemSpecs {
+            gpus,
+            ..make_specs_no_gpu()
+        };
+        assert_eq!(
+            specs.narrowed_pcie_warnings(),
+            vec![
+                "AMD Radeon RX 7900 XTX reports PCIe x4; the card supports x16. \
+                 AMD links can drop at idle; re-check under load before drawing conclusions about slot wiring."
+            ]
+        );
+    }
+
+    // Without an on-card switch the GPU is the device below the root port and
+    // its own link is the slot link; the root port's widths are not used.
+    // When the device below the root port can't be found or has no readable
+    // widths, the GPU's own files are read as before.
+    #[cfg(unix)]
+    #[test]
+    fn amd_sysfs_reads_gpu_link_without_switch_and_falls_back_to_it() {
+        let gpu = Some(("8", "16"));
+        let cases: [(&str, &PcieTreePath<'_>); 5] = [
+            (
+                "no-switch",
+                &[
+                    ("pci0000:00", None),
+                    ("0000:00:01.1", Some(("8", "8"))),
+                    ("0000:01:00.0", gpu),
+                ],
+            ),
+            (
+                "on-root-bus",
+                &[("pci0000:00", None), ("0000:00:02.0", gpu)],
+            ),
+            (
+                "below-root-port-without-widths",
+                &[
+                    ("pci0000:00", None),
+                    ("0000:00:01.1", Some(("16", "16"))),
+                    ("0000:01:00.0", None),
+                    ("0000:02:00.0", Some(("16", "16"))),
+                    ("0000:03:00.0", gpu),
+                ],
+            ),
+            (
+                "non-pci-directory-on-path",
+                &[
+                    ("pci0000:00", None),
+                    ("0000:00:01.1", Some(("16", "16"))),
+                    ("bridge", Some(("16", "16"))),
+                    ("0000:03:00.0", gpu),
+                ],
+            ),
+            ("no-root-bus", &[("platform", None), ("0000:03:00.0", gpu)]),
+        ];
+
+        let root = pcie_tree_root("amd-pcie-fallback");
+        let mut observed = Vec::new();
+        for (case, path) in cases {
+            let case_root = root.join(case);
+            pcie_tree_card(&case_root, "card0", path);
+            let gpus =
+                SystemSpecs::detect_amd_gpu_sysfs_info_from_root(&case_root.join("drm"), |_, _| {
+                    Some("AMD Radeon RX 6600".to_string())
+                });
+            observed.push((case, pcie_widths(&gpus)));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        for (case, widths) in observed {
+            assert_eq!(widths, vec![(Some(8), Some(16))], "{case}");
+        }
+    }
+
+    // An Arc card is root port, then the card's upstream port, a downstream
+    // port and the GPU. The GPU and the downstream port report Gen1 x1; only
+    // the upstream port shows the slot link (Intel support article
+    // 000094587). `lspci -nnD` addresses resolve through
+    // `bus/pci/devices/<addr>` symlinks, as in sysfs. The integrated GPU gets
+    // no link, and neither does a card whose address can't be resolved.
+    #[cfg(unix)]
+    #[test]
+    fn intel_arc_reads_slot_link_above_on_card_switch() {
+        let root = pcie_tree_root("intel-pcie-arc");
+        let x1 = Some(("1", "1"));
+        for (bus, root_port, slot, base) in [
+            ("pci0000:00", "0000:00:01.0", "16", 0x01),
+            ("pci0000:00", "0000:00:1c.4", "4", 0x05),
+        ] {
+            let upstream = format!("0000:{base:02x}:00.0");
+            let downstream = format!("0000:{:02x}:01.0", base + 1);
+            let gpu = format!("0000:{:02x}:00.0", base + 2);
+            let dir = pcie_tree_devices(
+                &root,
+                &[
+                    (bus, None),
+                    (root_port, Some((slot, slot))),
+                    (upstream.as_str(), Some((slot, "16"))),
+                    (downstream.as_str(), x1),
+                    (gpu.as_str(), x1),
+                ],
+            );
+            let link = root.join("bus/pci/devices").join(&gpu);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&dir, link).unwrap();
+        }
+        // A card whose address doesn't resolve into a PCI tree: its own x1
+        // files must not be taken as the slot link.
+        let unresolved = root.join("bus/pci/devices/0000:0b:00.0");
+        std::fs::create_dir_all(&unresolved).unwrap();
+        std::fs::write(unresolved.join("current_link_width"), "1").unwrap();
+        std::fs::write(unresolved.join("max_link_width"), "1").unwrap();
+
+        let text = "\
+0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics] [8086:46a6] (rev 0c)
+0000:03:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A770] [8086:56a0] (rev 08)
+0000:07:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A750] [8086:56a1] (rev 08)
+0000:0b:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc B580] [8086:e20b]";
+        let devices = root.join("bus/pci/devices");
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(
+            text,
+            64.0,
+            |_| Some(16.0),
+            |addr| SystemSpecs::sysfs_slot_pcie_link(&devices.join(addr)),
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let links: Vec<_> = gpus
+            .iter()
+            .map(|gpu| {
+                let widths: Vec<_> = gpu
+                    .pcie_links
+                    .iter()
+                    .map(|l| (l.width, l.max_width))
+                    .collect();
+                (gpu.name.as_str(), widths)
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                (
+                    "Intel Alder Lake-P GT2 [Iris Xe Graphics] (integrated)",
+                    vec![]
+                ),
+                ("Intel Arc A770", vec![(Some(16), Some(16))]),
+                ("Intel Arc A750", vec![(Some(4), Some(16))]),
+                ("Intel Arc B580", vec![]),
+            ]
+        );
+
+        let specs = SystemSpecs {
+            gpus,
+            ..make_specs_no_gpu()
+        };
+        assert_eq!(
+            specs.narrowed_pcie_warnings(),
+            vec![
+                "Intel Arc A750 runs at PCIe x4; the card supports x16. \
+                 Expected in laptops, eGPU enclosures and slots wired for fewer lanes."
+            ]
+        );
+    }
+
+    // The link lookup gets the discrete card's address, not the iGPU's, and
+    // a card it has nothing for keeps an empty link list.
+    #[test]
+    fn intel_pcie_link_lookup_is_per_discrete_card() {
+        let text = "\
+0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics] [8086:46a6] (rev 0c)
+0000:03:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]
+0000:04:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]";
+        let asked = std::cell::RefCell::new(Vec::new());
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(
+            text,
+            64.0,
+            |_| Some(24.0),
+            |addr| {
+                asked.borrow_mut().push(addr.to_string());
+                (addr == "0000:03:00.0").then_some(PcieLink {
+                    index: None,
+                    generation: None,
+                    width: Some(8),
+                    max_generation: None,
+                    max_width: Some(16),
+                })
+            },
+        );
+
+        assert_eq!(*asked.borrow(), vec!["0000:03:00.0", "0000:04:00.0"]);
+        assert_eq!(gpus.len(), 3, "{gpus:?}");
+        assert!(gpus[0].pcie_links.is_empty(), "iGPU has no link");
+        assert_eq!(
+            gpus[1]
+                .pcie_links
+                .iter()
+                .map(|l| (l.width, l.max_width))
+                .collect::<Vec<_>>(),
+            vec![(Some(8), Some(16))]
+        );
+        assert!(gpus[2].pcie_links.is_empty());
+    }
+
+    #[test]
+    fn sysfs_pci_names_are_recognised() {
+        use super::{is_sysfs_pci_address, is_sysfs_pci_root_bus};
+
+        for name in ["pci0000:00", "pci0000:b2", "pci10000:e0"] {
+            assert!(is_sysfs_pci_root_bus(name), "{name}");
+        }
+        for name in [
+            "pci0000",
+            "pci000:00",
+            "pci0000:0",
+            "pcix0000:00",
+            "0000:00",
+            "pci0000:zz",
+        ] {
+            assert!(!is_sysfs_pci_root_bus(name), "{name}");
+        }
+        for name in ["0000:03:00.0", "0000:00:1b.4", "10000:e1:00.0"] {
+            assert!(is_sysfs_pci_address(name), "{name}");
+        }
+        for name in [
+            "0000:03:00",
+            "000:03:00.0",
+            "0000:3:00.0",
+            "0000:03:00.10",
+            "card0",
+            "pci0000:00",
+        ] {
+            assert!(!is_sysfs_pci_address(name), "{name}");
+        }
+    }
+
     #[test]
     fn test_measured_ram_bandwidth_plausible_and_cached() {
         // May legitimately be None on a starved CI runner; when it measures,
@@ -3419,7 +5271,7 @@ mod tests {
 
     #[test]
     fn test_parse_nvidia_smi_does_not_sum_multi_gpu_vram() {
-        let text = "24564, NVIDIA GeForce RTX 4090\n24564, NVIDIA GeForce RTX 4090\n";
+        let text = include_str!("../tests/fixtures/hardware/nvidia/standard-identical.csv");
         let gpus = SystemSpecs::parse_nvidia_smi_list(text);
 
         assert_eq!(gpus.len(), 1);
@@ -3433,7 +5285,7 @@ mod tests {
 
     #[test]
     fn test_parse_nvidia_smi_keeps_distinct_models() {
-        let text = "24564, NVIDIA GeForce RTX 4090\n16376, NVIDIA GeForce RTX 4080\n";
+        let text = include_str!("../tests/fixtures/hardware/nvidia/standard-distinct.csv");
         let gpus = SystemSpecs::parse_nvidia_smi_list(text);
 
         assert_eq!(gpus.len(), 2);
@@ -3488,10 +5340,7 @@ mod tests {
 
     #[test]
     fn test_parse_extended_tegra_unified_memory() {
-        // NVIDIA Tegra / Grace Blackwell: ATS addressing, VRAM is [N/A]
-        // On a real system, /proc/meminfo would provide the fallback.
-        // In tests, /proc/meminfo may or may not exist.
-        let text = "ATS, [N/A], NVIDIA Thor\n";
+        let text = include_str!("../tests/fixtures/hardware/nvidia/extended-unified.csv");
         let gpus = SystemSpecs::parse_nvidia_smi_extended(text);
 
         assert_eq!(gpus.len(), 1);
@@ -3499,6 +5348,21 @@ mod tests {
         assert!(gpus[0].unified_memory, "ATS should set unified_memory=true");
         // VRAM comes from /proc/meminfo; if unavailable, it's None
         // (on Linux test machines it will be Some, on macOS CI it will be None)
+    }
+
+    #[test]
+    fn test_parse_nvidia_smi_single_and_empty_fixtures() {
+        let single = include_str!("../tests/fixtures/hardware/nvidia/standard-single.csv");
+        let gpus = SystemSpecs::parse_nvidia_smi_list(single);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(gpus[0].count, 1);
+        assert_eq!(gpus[0].backend, super::GpuBackend::Cuda);
+        assert!(!gpus[0].unified_memory);
+
+        let empty = include_str!("../tests/fixtures/hardware/nvidia/empty.txt");
+        assert!(SystemSpecs::parse_nvidia_smi_list(empty).is_empty());
+        assert!(SystemSpecs::parse_nvidia_smi_extended(empty).is_empty());
     }
 
     #[test]
@@ -3655,6 +5519,68 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
                 "NVIDIA GeForce RTX 4090".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_vulkan_gpus_filters_basic_render_driver_from_summary() {
+        // Windows ARM report in #301: Microsoft Basic Render Driver is a CPU
+        // renderer, and the Direct3D12 Adreno entry is Mesa's Dozen wrapper
+        // around the native Adreno listed in GPU0.
+        let text = "\
+GPU0:
+    deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+    deviceName = Qualcomm(R) Adreno(TM) X1-85 GPU
+GPU1:
+    deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+    deviceName = Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU)
+GPU2:
+    deviceType = PHYSICAL_DEVICE_TYPE_CPU
+    deviceName = Microsoft Direct3D12 (Microsoft Basic Render Driver)
+";
+        let gpus = SystemSpecs::parse_vulkan_gpus(text);
+        let names_and_counts: Vec<_> = gpus
+            .iter()
+            .map(|gpu| (gpu.name.as_str(), gpu.count))
+            .collect();
+        assert_eq!(
+            names_and_counts,
+            vec![("Qualcomm(R) Adreno(TM) X1-85 GPU", 1)]
+        );
+    }
+
+    #[test]
+    fn test_parse_vulkan_gpus_keeps_dozen_only_gpu() {
+        // With no native driver, the Dozen wrapper is the only entry for the GPU.
+        let text = "\
+GPU0:
+    deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+    deviceName = Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU)
+";
+        let gpus = SystemSpecs::parse_vulkan_gpus(text);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(
+            gpus[0].name,
+            "Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU)"
+        );
+        assert_eq!(gpus[0].count, 1);
+    }
+
+    #[test]
+    fn test_parse_vulkan_gpus_filters_basic_render_driver_from_gpu_id_lines() {
+        let software_only = "GPU id = 0 (Microsoft Direct3D12 (Microsoft Basic Render Driver))";
+        assert!(SystemSpecs::parse_vulkan_gpus(software_only).is_empty());
+
+        let text = "\
+GPU id = 0 (Microsoft Direct3D12 (Microsoft Basic Render Driver))
+GPU id = 1 (Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU))
+";
+        let gpus = SystemSpecs::parse_vulkan_gpus(text);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(
+            gpus[0].name,
+            "Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU)"
+        );
+        assert_eq!(gpus[0].count, 1);
     }
 
     #[test]
@@ -3821,6 +5747,7 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -3844,9 +5771,13 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
                 backend: super::GpuBackend::Cuda,
                 count: 1,
                 unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             }],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
@@ -3888,11 +5819,169 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
     }
 
     #[test]
+    fn test_gpu_override_clears_detected_free_vram() {
+        let mut specs = make_specs_with_gpu();
+        specs.gpus[0].free_vram_gb = Some(7.62);
+        specs.gpus[0].free_vram_per_card_gb = vec![7.62];
+        let specs = specs.with_gpu_memory_override(4.0);
+        assert_eq!(specs.gpus[0].free_vram_gb, None);
+        assert!(specs.gpus[0].free_vram_per_card_gb.is_empty());
+    }
+
+    #[test]
     fn test_gpu_override_synthetic_gpu_clears_gpu_available() {
         let mut specs = make_specs_no_gpu();
         specs.gpu_available_gb = Some(11.84);
         let specs = specs.with_gpu_memory_override(24.0);
         assert_eq!(specs.gpu_available_gb, None);
+    }
+
+    // `--memory` on an Apple Silicon box running Asahi Linux (#1267) used to
+    // label the synthetic GPU Metal, since that path keyed on aarch64 or an
+    // "Apple" CPU name. Metal exists only on macOS.
+    #[test]
+    fn test_gpu_override_synthetic_gpu_is_metal_only_on_macos() {
+        let mut specs = make_specs_no_gpu();
+        specs.cpu_name = "Apple M1 Max".to_string();
+        let specs = specs.with_gpu_memory_override(49.0);
+        let is_metal = specs.backend == GpuBackend::Metal;
+        assert_eq!(is_metal, cfg!(target_os = "macos"));
+        assert_eq!(specs.gpus[0].backend, specs.backend);
+
+        // An Intel Mac keeps the CUDA fallback it had before.
+        let mut intel = make_specs_no_gpu();
+        intel.cpu_name = "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz".to_string();
+        let is_metal = intel.with_gpu_memory_override(8.0).backend == GpuBackend::Metal;
+        assert_eq!(
+            is_metal,
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        );
+    }
+
+    fn assert_gb(actual: Option<f64>, expected: f64) {
+        let actual = actual.expect("expected a capacity");
+        assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn test_gpu_memory_percent_scales_detected_vram() {
+        let mut specs = make_specs_with_gpu();
+        specs.gpu_vram_gb = Some(12.0);
+        specs.total_gpu_vram_gb = Some(12.0);
+        specs.gpus[0].vram_gb = Some(12.0);
+        let specs = specs.with_gpu_memory_percent(90.0);
+        assert_gb(specs.gpu_vram_gb, 10.8);
+        assert_gb(specs.total_gpu_vram_gb, 10.8);
+        assert_gb(specs.gpus[0].vram_gb, 10.8);
+        assert_eq!(specs.total_ram_gb, 32.0);
+    }
+
+    #[test]
+    fn test_gpu_memory_percent_scales_every_card_in_a_mixed_rig() {
+        let mut specs = make_specs_with_gpu();
+        specs.gpus[0].count = 2;
+        specs.gpus.push(super::GpuInfo {
+            name: "NVIDIA RTX 3060".to_string(),
+            vram_gb: Some(12.0),
+            backend: super::GpuBackend::Cuda,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        });
+        specs.total_gpu_vram_gb = Some(28.0);
+        let specs = specs.with_gpu_memory_percent(50.0);
+        assert_gb(specs.gpus[0].vram_gb, 4.0);
+        assert_gb(specs.gpus[1].vram_gb, 6.0);
+        assert_gb(specs.total_gpu_vram_gb, 14.0);
+    }
+
+    #[test]
+    fn test_gpu_memory_percent_caps_free_vram_at_reduced_capacity() {
+        let mut specs = make_specs_with_gpu();
+        specs.gpus[0].free_vram_gb = Some(7.5);
+        specs.gpu_available_gb = Some(7.5);
+        let busy = specs.clone().with_gpu_memory_percent(50.0);
+        assert_gb(busy.gpus[0].free_vram_gb, 4.0);
+        assert_gb(busy.gpu_available_gb, 4.0);
+        assert_gb(Some(busy.gpu_fit_pool_gb()), 4.0);
+
+        let idle = specs.with_gpu_memory_percent(95.0);
+        assert_gb(idle.gpu_available_gb, 7.5);
+
+        let mut uneven = make_specs_with_gpu();
+        uneven.gpus[0].free_vram_gb = Some(8.0);
+        let mut second = uneven.gpus[0].clone();
+        second.free_vram_gb = Some(1.0);
+        uneven.gpus.push(second);
+        uneven.total_gpu_vram_gb = Some(16.0);
+        uneven.gpu_available_gb = Some(9.0);
+        let uneven = uneven.with_gpu_memory_percent(50.0);
+        assert_gb(uneven.gpus[0].free_vram_gb, 4.0);
+        assert_gb(uneven.gpus[1].free_vram_gb, 1.0);
+        assert_gb(uneven.gpu_available_gb, 5.0);
+
+        let mut grouped = make_specs_with_gpu();
+        grouped.gpus[0].count = 2;
+        grouped.gpus[0].free_vram_gb = Some(14.0);
+        grouped.total_gpu_vram_gb = Some(16.0);
+        grouped.gpu_available_gb = Some(14.0);
+        let grouped = grouped.with_gpu_memory_percent(50.0);
+        assert_gb(grouped.gpus[0].free_vram_gb, 8.0);
+        assert_gb(grouped.gpu_available_gb, 8.0);
+
+        let mut grouped_uneven = make_specs_with_gpu();
+        grouped_uneven.gpus[0].count = 2;
+        grouped_uneven.gpus[0].free_vram_gb = Some(8.0);
+        grouped_uneven.gpus[0].free_vram_per_card_gb = vec![8.0, 0.0];
+        grouped_uneven.total_gpu_vram_gb = Some(16.0);
+        grouped_uneven.gpu_available_gb = Some(8.0);
+        let grouped_uneven = grouped_uneven.with_gpu_memory_percent(50.0);
+        assert_gb(grouped_uneven.gpus[0].free_vram_gb, 4.0);
+        assert_gb(grouped_uneven.gpu_available_gb, 4.0);
+    }
+
+    #[test]
+    fn test_ram_percent_scales_total_and_caps_available() {
+        let specs = make_specs_with_gpu().with_ram_percent(75.0);
+        assert_eq!(specs.total_ram_gb, 24.0);
+        assert_eq!(specs.available_ram_gb, 24.0);
+        let specs = make_specs_with_gpu().with_ram_percent(50.0);
+        assert_eq!(specs.total_ram_gb, 16.0);
+        assert_eq!(specs.available_ram_gb, 16.0);
+        assert_gb(specs.total_gpu_vram_gb, 8.0);
+    }
+
+    #[test]
+    fn test_ram_percent_on_unified_memory_caps_the_shared_pool() {
+        let mut specs = make_specs_with_gpu();
+        specs.unified_memory = true;
+        specs.gpu_vram_gb = Some(32.0);
+        specs.total_gpu_vram_gb = Some(32.0);
+        specs.gpu_available_gb = Some(24.0);
+        specs.gpus[0].vram_gb = Some(32.0);
+        specs.gpus[0].unified_memory = true;
+        let specs = specs.with_ram_percent(50.0);
+        assert_eq!(specs.total_ram_gb, 16.0);
+        assert_gb(specs.gpu_vram_gb, 16.0);
+        assert_gb(specs.total_gpu_vram_gb, 16.0);
+        assert_gb(specs.gpus[0].vram_gb, 16.0);
+        assert_gb(specs.gpu_available_gb, 16.0);
+    }
+
+    #[test]
+    fn test_gpu_memory_percent_on_unified_memory_leaves_ram() {
+        let mut specs = make_specs_with_gpu();
+        specs.unified_memory = true;
+        specs.gpu_vram_gb = Some(32.0);
+        specs.total_gpu_vram_gb = Some(32.0);
+        specs.gpus[0].vram_gb = Some(32.0);
+        specs.gpus[0].unified_memory = true;
+        let specs = specs.with_gpu_memory_percent(80.0);
+        assert_gb(specs.total_gpu_vram_gb, 25.6);
+        assert_eq!(specs.total_ram_gb, 32.0);
+        assert_eq!(specs.available_ram_gb, 24.0);
     }
 
     // ── format_unified_memory_line ───────────────────────────────────
@@ -3982,6 +6071,393 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
         // A physical read *below* the OS view (bad WMI data) must never win.
         let got = super::apply_ram_carveout_override(32.0, 16.0);
         assert!((got - 32.0).abs() < f64::EPSILON);
+    }
+
+    // ── issue #964: BIOS UMA carveouts on Linux (Strix Halo) ─────────
+
+    // rocm-smi output from issue #964 (idahomst): Asus ProArt PX13, 128 GB,
+    // "UMA Frame Buffer Size: 96GB" in BIOS. Some builds print the
+    // low-power warning on stdout ahead of the table.
+    const STRIX_HALO_ROCM_VRAM: &str = "\
+============================ ROCm System Management Interface ============================
+WARNING: AMD GPU device(s) is/are in a low-power state. Check power control/runtime_status
+
+================================== Memory Usage (Bytes) ==================================
+GPU[0]          : VRAM Total Memory (B): 103079215104
+GPU[0]          : VRAM Total Used Memory (B): 933543936
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+";
+    const STRIX_HALO_ROCM_PRODUCT: &str = "\
+============================ ROCm System Management Interface ============================
+====================================== Product Info ======================================
+GPU[0]          : Card Series:          AMD Radeon 8060S Graphics
+GPU[0]          : Card Model:           0x1586
+GPU[0]          : Card Vendor:          Advanced Micro Devices, Inc. [AMD/ATI]
+GPU[0]          : Card SKU:             STRXLGEN
+GPU[0]          : Subsystem ID:         0x1714
+GPU[0]          : Device Rev:           0xc1
+GPU[0]          : Node ID:              1
+GPU[0]          : GUID:                 51717
+GPU[0]          : GFX Version:          gfx1151
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+";
+    const STRIX_HALO_CPU: &str = "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S";
+    const STRIX_HALO_LEFTOVER_RAM_GB: f64 = 30.977_878_570_556_64;
+
+    #[test]
+    fn test_parse_rocm_smi_strix_halo_reports_carveout() {
+        let gpus =
+            SystemSpecs::parse_rocm_smi_output(STRIX_HALO_ROCM_VRAM, Some(STRIX_HALO_ROCM_PRODUCT));
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        // The gfx suffix is only ever added by the product parser, which is
+        // how the doctor dump proves rocm-smi succeeded on that box.
+        assert_eq!(gpus[0].name, "AMD Radeon 8060S Graphics (gfx1151)");
+        let vram_gb = gpus[0].vram_gb.expect("vram");
+        assert!((vram_gb - 96.0).abs() < 1e-9, "{vram_gb}");
+    }
+
+    // The doctor dump in #964 showed gpu_vram_gb = 30.98: the override took
+    // the rocm-smi card above and replaced its 96 GB with the leftover
+    // sysinfo RAM. With the carveout folded back into the RAM total, the
+    // pool it substitutes is the installed ~128 GB.
+    #[test]
+    fn test_unified_apu_override_grades_against_installed_pool() {
+        let mut gpus =
+            SystemSpecs::parse_rocm_smi_output(STRIX_HALO_ROCM_VRAM, Some(STRIX_HALO_ROCM_PRODUCT));
+        let pool = STRIX_HALO_LEFTOVER_RAM_GB + 96.0;
+        SystemSpecs::apply_amd_unified_apu_override(&mut gpus, STRIX_HALO_CPU, pool);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert!(gpus[0].unified_memory);
+        assert_eq!(gpus[0].vram_gb, Some(pool));
+        assert!(
+            pool > 126.0,
+            "pool must be the installed total, not leftover RAM: {pool}"
+        );
+        assert_eq!(gpus[0].name, "AMD Radeon 8060S Graphics (gfx1151)");
+    }
+
+    #[test]
+    fn test_unified_apu_override_synthesizes_and_renames() {
+        // No probe found the iGPU: one is created from the CPU model.
+        let mut gpus = Vec::new();
+        SystemSpecs::apply_amd_unified_apu_override(&mut gpus, STRIX_HALO_CPU, 128.0);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, format!("{STRIX_HALO_CPU} (integrated)"));
+        assert!(gpus[0].unified_memory);
+        assert_eq!(gpus[0].vram_gb, Some(128.0));
+
+        // A generic probe name ("N/A" from rocm-smi) is replaced by the APU
+        // model, a specific one is kept.
+        let mut gpus = vec![super::GpuInfo {
+            name: "AMD GPU".to_string(),
+            vram_gb: Some(0.5),
+            backend: GpuBackend::Rocm,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        }];
+        SystemSpecs::apply_amd_unified_apu_override(&mut gpus, STRIX_HALO_CPU, 128.0);
+        assert_eq!(gpus[0].name, format!("{STRIX_HALO_CPU} (integrated)"));
+        assert_eq!(gpus[0].vram_gb, Some(128.0));
+
+        // Not a Ryzen AI MAX: untouched.
+        let mut gpus = Vec::new();
+        SystemSpecs::apply_amd_unified_apu_override(
+            &mut gpus,
+            "AMD Ryzen 7 8845HS w/ Radeon 780M Graphics",
+            32.0,
+        );
+        assert!(gpus.is_empty());
+    }
+
+    // -- Apple Silicon under Asahi Linux (#1267) -----------------------------
+
+    // The `asahi` fixture is the DRM layout from the #1267 doctor report:
+    // card1 bound to `asahi` (the GPU), card2 to `apple-drm` (the display
+    // controller). Nothing else reports this GPU, so it is detected here as
+    // a unified-memory Vulkan device sized to system RAM.
+    #[test]
+    fn asahi_drm_fixture_yields_unified_vulkan_gpu() {
+        assert!(SystemSpecs::has_asahi_gpu(&sysfs_fixture("asahi")));
+
+        let mut gpus = Vec::new();
+        SystemSpecs::apply_asahi_unified_gpu(&mut gpus, 62.66);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple Silicon GPU (Asahi)");
+        assert_eq!(gpus[0].backend, GpuBackend::Vulkan);
+        assert!(gpus[0].unified_memory);
+        assert_eq!(gpus[0].vram_gb, Some(62.66));
+        assert_eq!(gpus[0].count, 1);
+
+        // It is the only GPU on these machines, so the discrete-GPU filter
+        // must keep it.
+        assert_eq!(SystemSpecs::prefer_discrete_gpus(gpus).len(), 1);
+    }
+
+    // Other DRM drivers are not the Asahi GPU: a discrete amdgpu card, the
+    // firmware framebuffer of a box with no GPU driver, and `apple-drm` on
+    // its own (display controller only), plus a missing DRM root.
+    #[test]
+    fn asahi_drm_scan_ignores_other_drivers() {
+        for fixture in [
+            "amdgpu-discrete",
+            "simpledrm",
+            "apple-drm-only",
+            "does-not-exist",
+        ] {
+            assert!(
+                !SystemSpecs::has_asahi_gpu(&sysfs_fixture(fixture)),
+                "{fixture}"
+            );
+        }
+    }
+
+    // With `vulkaninfo` installed, Mesa's Asahi driver already lists the GPU
+    // under the chip's name. That entry is marked unified rather than a
+    // second GPU being added.
+    #[test]
+    fn asahi_marks_the_mesa_vulkan_device_unified() {
+        let summary = "\
+GPU0:
+deviceName         = Apple M1 Max (G13C C0)
+";
+        let mut gpus = SystemSpecs::parse_vulkan_gpus(summary);
+        assert!(!gpus[0].unified_memory);
+
+        SystemSpecs::apply_asahi_unified_gpu(&mut gpus, 62.66);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M1 Max (G13C C0)");
+        assert_eq!(gpus[0].backend, GpuBackend::Vulkan);
+        assert!(gpus[0].unified_memory);
+        assert_eq!(gpus[0].vram_gb, Some(62.66));
+        assert_eq!(SystemSpecs::prefer_discrete_gpus(gpus).len(), 1);
+    }
+
+    /// `SystemSpecs` for the #1267 M1 Max (62.66 GB, 10 cores) as `detect`
+    /// assembles it from `gpus`, the first being primary.
+    fn asahi_m1_max_specs(gpus: Vec<GpuInfo>) -> SystemSpecs {
+        let primary = gpus.first().cloned();
+        SystemSpecs {
+            total_ram_gb: 62.66,
+            available_ram_gb: 53.24,
+            total_cpu_cores: 10,
+            cpu_name: "Icestorm-M1-Max".to_string(),
+            has_gpu: primary.is_some(),
+            gpu_vram_gb: primary.as_ref().and_then(|g| g.vram_gb),
+            total_gpu_vram_gb: primary.as_ref().and_then(|g| g.vram_gb),
+            gpu_available_gb: None,
+            gpu_name: primary.as_ref().map(|g| g.name.clone()),
+            gpu_count: gpus.iter().map(|g| g.count).sum(),
+            unified_memory: primary.as_ref().is_some_and(|g| g.unified_memory),
+            backend: primary.map_or(GpuBackend::CpuArm, |g| g.backend),
+            gpus,
+            cluster_mode: false,
+            cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
+        }
+    }
+
+    /// The same machine on macOS: Metal, named after the chip.
+    fn macos_metal_specs(chip: &str) -> SystemSpecs {
+        asahi_m1_max_specs(vec![GpuInfo {
+            name: chip.to_string(),
+            vram_gb: Some(62.66),
+            backend: GpuBackend::Metal,
+            count: 1,
+            unified_memory: true,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        }])
+    }
+
+    /// Asahi specs with the GPU as `vulkaninfo` names it, or from the DRM
+    /// scan alone when `mesa_name` is `None`.
+    fn asahi_specs(mesa_name: Option<&str>) -> SystemSpecs {
+        assert!(SystemSpecs::has_asahi_gpu(&sysfs_fixture("asahi")));
+        let mut gpus = match mesa_name {
+            Some(name) => {
+                SystemSpecs::parse_vulkan_gpus(&format!("GPU0:\ndeviceName         = {name}\n"))
+            }
+            None => Vec::new(),
+        };
+        SystemSpecs::apply_asahi_unified_gpu(&mut gpus, 62.66);
+        asahi_m1_max_specs(gpus)
+    }
+
+    fn catalog_model(name: &str) -> crate::models::LlmModel {
+        crate::models::ModelDatabase::new()
+            .get_all_models()
+            .iter()
+            .find(|m| m.name == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is in the catalog"))
+    }
+
+    // llama.cpp's Vulkan backend on Asahi runs well below its Metal backend
+    // on the same chip, so the Asahi estimate must not use the Apple
+    // bandwidth figure the macOS estimate uses (#1267). With or without
+    // Mesa's name, the M1 Max gets the Vulkan constant.
+    #[test]
+    fn asahi_speed_estimate_stays_below_the_macos_metal_one() {
+        use crate::fit::ModelFit;
+
+        let drm_only = asahi_specs(None);
+        let mesa = asahi_specs(Some("Apple M1 Max (G13C C0)"));
+        let macos = macos_metal_specs("Apple M1 Max");
+        assert!(mesa.is_apple_gpu_on_vulkan());
+        assert!(!drm_only.is_apple_gpu_on_vulkan());
+        assert!(!macos.is_apple_gpu_on_vulkan());
+
+        for name in [
+            "meta-llama/Llama-3.1-8B-Instruct",
+            "Qwen/Qwen3-32B",
+            "Qwen/Qwen3-30B-A3B",
+        ] {
+            let model = catalog_model(name);
+            let metal = ModelFit::analyze_with_forced_runtime(
+                &model,
+                &macos,
+                None,
+                Some(crate::fit::InferenceRuntime::LlamaCpp),
+            );
+            let drm = ModelFit::analyze(&model, &drm_only);
+            let named = ModelFit::analyze(&model, &mesa);
+            assert_eq!(metal.estimate_basis.method, "gpu_bandwidth_roofline");
+            for fit in [&drm, &named] {
+                assert_eq!(fit.runtime, crate::fit::InferenceRuntime::LlamaCpp);
+                assert_eq!(fit.best_quant, metal.best_quant, "{name}");
+                assert_eq!(fit.estimate_basis.method, "backend_constant", "{name}");
+                assert_eq!(fit.estimate_basis.gpu_bandwidth_gbps, None, "{name}");
+                assert!(
+                    fit.estimated_tps < metal.estimated_tps,
+                    "{name}: {} vs Metal {}",
+                    fit.estimated_tps,
+                    metal.estimated_tps
+                );
+            }
+            assert_eq!(drm.estimated_tps, named.estimated_tps, "{name}");
+        }
+    }
+
+    // On a base M1 the Vulkan constant would beat the chip's own Metal
+    // roofline, so the lower roofline is used instead.
+    #[test]
+    fn asahi_speed_estimate_is_capped_at_the_chip_roofline() {
+        use crate::fit::ModelFit;
+
+        let mesa = asahi_specs(Some("Apple M1 (G13G B1)"));
+        let macos = macos_metal_specs("Apple M1");
+        let model = catalog_model("meta-llama/Llama-3.1-8B-Instruct");
+        let metal = ModelFit::analyze_with_forced_runtime(
+            &model,
+            &macos,
+            None,
+            Some(crate::fit::InferenceRuntime::LlamaCpp),
+        );
+        let asahi = ModelFit::analyze(&model, &mesa);
+        assert_eq!(asahi.best_quant, metal.best_quant);
+        assert_eq!(asahi.estimate_basis.method, "gpu_bandwidth_roofline");
+        assert_eq!(asahi.estimate_basis.gpu_bandwidth_gbps, Some(68.0));
+        assert!(asahi.estimated_tps <= metal.estimated_tps);
+    }
+
+    // The embedded measured runs for the Apple presets come from macOS.
+    // Mesa's "Apple M1 Max (G13C C0)" contains the preset's "M1 Max", but
+    // those Metal figures must not be attached to the Asahi GPU.
+    #[test]
+    fn asahi_gpu_does_not_match_the_macos_measured_presets() {
+        let macos = macos_metal_specs("Apple M1 Max");
+        let preset = crate::benchmarks::cached_preset_for_specs(&macos).expect("M1 Max preset");
+        assert_eq!(preset.hardware_name, Some("M1 Max"));
+
+        let mesa = asahi_specs(Some("Apple M1 Max (G13C C0)"));
+        assert!(crate::benchmarks::cached_preset_for_specs(&mesa).is_none());
+    }
+
+    // The lspci line from the #964 dump must classify as integrated, since
+    // that is how the sysfs scan singles out the APU card.
+    #[test]
+    fn test_strix_halo_lspci_line_is_integrated_class() {
+        let line = "c4:00.0 Display controller [0380]: Advanced Micro Devices, Inc. [AMD/ATI] Strix Halo [Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics] [1002:1586] (rev c1)";
+        let name = SystemSpecs::extract_model_from_lspci_line(line).expect("model name");
+        assert!(SystemSpecs::is_integrated_gpu_name(&name), "{name}");
+    }
+
+    #[test]
+    fn test_apu_carveout_requires_one_integrated_measured_card() {
+        let pick = SystemSpecs::apu_uma_carveout_from_cards;
+        let card = |name: &str, vram: Option<f64>| AmdSysfsCard {
+            name: name.to_string(),
+            vram_gb: vram,
+            free_vram_gb: None,
+            pcie_link: None,
+        };
+
+        // APU + AMD dGPU laptop: the 780M's carveout, not the dGPU's VRAM.
+        assert_eq!(
+            pick(&[
+                card("AMD Radeon 780M Graphics", Some(8.0)),
+                card("AMD Radeon RX 7900 XTX", Some(24.0)),
+            ]),
+            Some(8.0)
+        );
+        // iGPU disabled in BIOS: the lone card is discrete, its VRAM is not RAM.
+        assert_eq!(
+            pick(&[card("Radeon RX 7700 XT / 7800 XT", Some(16.0))]),
+            None
+        );
+        // Unreadable mem_info_vram_total: nothing to add.
+        assert_eq!(pick(&[card("Radeon Graphics", None)]), None);
+        // Two integrated-looking cards: ambiguous, so no guess.
+        assert_eq!(
+            pick(&[
+                card("Radeon Graphics", Some(2.0)),
+                card("Radeon Graphics", Some(0.5)),
+            ]),
+            None
+        );
+        assert_eq!(pick(&[]), None);
+    }
+
+    // sysfs fixture built from the #964 dump: card1 vendor=0x1002
+    // device=0x1586 driver=amdgpu mem_info_vram_total=103079215104. Added to
+    // the leftover 30.98 GB this recovers the installed 128 GB.
+    #[test]
+    fn amd_sysfs_fixture_strix_halo_carveout_recovers_installed_ram() {
+        let root = sysfs_fixture("strix-halo");
+        let cards = SystemSpecs::scan_amd_sysfs_cards(&root, |card, _| {
+            assert_eq!(card, "card1");
+            Some("Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics".to_string())
+        });
+        let carveout = SystemSpecs::apu_uma_carveout_from_cards(&cards).expect("carveout");
+        assert!((carveout - 96.0).abs() < 1e-9, "{carveout}");
+        let total = STRIX_HALO_LEFTOVER_RAM_GB + carveout;
+        assert!((126.9..=128.0).contains(&total), "{total}");
+    }
+
+    // The measured scan must not fall back to the name-based VRAM estimate:
+    // a 8060S without a readable carveout would otherwise "measure" 32 GB.
+    #[test]
+    fn amd_sysfs_scan_never_estimates_vram() {
+        let root = sysfs_fixture("missing-vram");
+        let cards = SystemSpecs::scan_amd_sysfs_cards(&root, |_, _| {
+            Some("AMD Radeon 8060S Graphics".to_string())
+        });
+        assert_eq!(
+            cards,
+            vec![AmdSysfsCard {
+                name: "AMD Radeon 8060S Graphics".to_string(),
+                vram_gb: None,
+                free_vram_gb: None,
+                pcie_link: None,
+            }]
+        );
+        assert_eq!(SystemSpecs::apu_uma_carveout_from_cards(&cards), None);
     }
 
     #[test]
@@ -4077,6 +6553,80 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
         assert_eq!(
             super::gpu_memory_bandwidth_gbps("NVIDIA GeForce RTX 5060"),
             Some(256.0)
+        );
+    }
+
+    // ── bandwidth: mobile SKUs (#919) ────────────────────────
+
+    // A "Laptop GPU" name must not inherit its desktop namesake's figure.
+    // The desktop RTX 5070 reaches 672 GB/s over a 192-bit bus; the laptop
+    // part has 128 bits, on which 672 GB/s would need 42 Gbps memory. No
+    // mobile table is kept, so these fall back to the fixed constant.
+    #[test]
+    fn test_bandwidth_mobile_skus_are_unrecognized() {
+        for name in [
+            "NVIDIA GeForce RTX 5070 Laptop GPU",
+            "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+            "NVIDIA GeForce RTX 4090 Laptop GPU",
+            "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
+            "NVIDIA GeForce RTX 2070 with Max-Q Design",
+            "NVIDIA GeForce GTX 1660 Ti Mobile",
+        ] {
+            assert_eq!(
+                super::gpu_memory_bandwidth_gbps(name),
+                None,
+                "{name} took the desktop card's bandwidth"
+            );
+        }
+    }
+
+    // The guard is keyed on the mobile marker, not on the model number, so
+    // the desktop cards keep their entries.
+    #[test]
+    fn test_bandwidth_desktop_names_unaffected_by_mobile_guard() {
+        assert_eq!(
+            super::gpu_memory_bandwidth_gbps("NVIDIA GeForce RTX 5070"),
+            Some(672.0)
+        );
+        assert_eq!(
+            super::gpu_memory_bandwidth_gbps("NVIDIA GeForce RTX 4090"),
+            Some(1008.0)
+        );
+        // "Max" in an Apple part is not the "Max-Q" marker.
+        assert_eq!(
+            super::gpu_memory_bandwidth_gbps("Apple M3 Max"),
+            Some(400.0)
+        );
+    }
+
+    // ── vram: mobile SKUs (#919) ───────────────────────────────
+
+    // Same failure mode in the VRAM fallback: the RTX 5070 Laptop GPU ships
+    // 8 GB (12 GB on the 2026 refresh), not the desktop card's 12. It must
+    // degrade to the generic per-family estimate rather than 0, so callers
+    // that only accept a positive estimate still get one.
+    #[test]
+    fn test_vram_mobile_skus_use_generic_estimate() {
+        assert_eq!(
+            super::estimate_vram_from_name("NVIDIA GeForce RTX 5070 Laptop GPU"),
+            8.0
+        );
+        assert_eq!(
+            super::estimate_vram_from_name("NVIDIA GeForce RTX 4090 Laptop GPU"),
+            8.0
+        );
+        assert_eq!(
+            super::estimate_vram_from_name("NVIDIA GeForce GTX 1650 Mobile"),
+            4.0
+        );
+        // Desktop names keep their exact figures.
+        assert_eq!(
+            super::estimate_vram_from_name("NVIDIA GeForce RTX 5070"),
+            12.0
+        );
+        assert_eq!(
+            super::estimate_vram_from_name("NVIDIA GeForce RTX 4090"),
+            24.0
         );
     }
 
@@ -4255,6 +6805,42 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
         assert!(!SystemSpecs::is_integrated_gpu_name(
             "Intel(R) Arc(TM) B580"
         ));
+        assert!(!SystemSpecs::is_integrated_gpu_name("Intel Arc A770"));
+        // Mobile discrete parts suffix the same code with "m", as in
+        // "Intel(R) Arc(TM) A770M Graphics".
+        assert!(!SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) A370M Graphics"
+        ));
+        assert!(!SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) A550M Graphics"
+        ));
+        assert!(!SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) A730M Graphics"
+        ));
+        assert!(!SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) A770M Graphics"
+        ));
+        assert!(!SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) A30M Graphics"
+        ));
+        assert!(!SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) A60M Graphics"
+        ));
+        assert!(!SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) Pro A30M Graphics"
+        ));
+        assert!(!SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) Pro A60M Graphics"
+        ));
+        // Core Ultra iGPUs name no series at all (issue #1096)
+        assert!(SystemSpecs::is_integrated_gpu_name("Intel(R) Graphics"));
+        assert!(SystemSpecs::is_integrated_gpu_name(
+            "Intel(R) Arc(TM) Graphics"
+        ));
+        assert!(SystemSpecs::is_integrated_gpu_name(
+            "Intel Arc Graphics 130V/140V"
+        ));
+        assert!(SystemSpecs::is_integrated_gpu_name("Intel Graphics"));
         // Explicit "(integrated)" tag from APU detection
         assert!(SystemSpecs::is_integrated_gpu_name(
             "AMD Ryzen AI 9 HX 370 w/ Radeon 890M (integrated)"
@@ -4287,6 +6873,72 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
     }
 
     #[test]
+    fn test_has_intel_arc_product_code_token_shape() {
+        // The predicate matches a bare A/B + digits token, so pin the token
+        // bounds directly: too short ("a70"), too long ("a770m0"), or a
+        // non-digit tail ("a770x") must not match, and the mobile "m"
+        // suffix must.
+        assert!(SystemSpecs::has_intel_arc_product_code("arc a770"));
+        assert!(SystemSpecs::has_intel_arc_product_code("arc a770m"));
+        assert!(SystemSpecs::has_intel_arc_product_code("arc pro b70"));
+        assert!(SystemSpecs::has_intel_arc_product_code("arc a30m"));
+        // Two-digit Arc Pro codes ("B70", "A50") are the 3-char case.
+        assert!(SystemSpecs::has_intel_arc_product_code("arc pro a50"));
+        // Too short to be a code: one digit after the family prefix.
+        assert!(!SystemSpecs::has_intel_arc_product_code("arc a7"));
+        assert!(!SystemSpecs::has_intel_arc_product_code("arc b5"));
+        // Out-of-shape tails must not be read as a code.
+        assert!(!SystemSpecs::has_intel_arc_product_code("arc a7700m"));
+        assert!(!SystemSpecs::has_intel_arc_product_code("arc a770m0"));
+        assert!(!SystemSpecs::has_intel_arc_product_code("arc a770x"));
+        assert!(!SystemSpecs::has_intel_arc_product_code("arc a77x0"));
+        // Family name alone is never a code.
+        assert!(!SystemSpecs::has_intel_arc_product_code(
+            "intel arc graphics"
+        ));
+        assert!(!SystemSpecs::has_intel_arc_product_code(
+            "intel(r) arc(tm) graphics"
+        ));
+    }
+
+    #[test]
+    fn test_prefer_discrete_gpus_keeps_intel_arc_mobile_alone() {
+        // A laptop with a discrete "Arc A370M" plus an Iris Xe iGPU: the
+        // mobile part's "m" suffix used to make it read as integrated, so the
+        // discrete set came out empty and both cards were kept — pooling the
+        // iGPU's shared-memory aperture back in, which is the bug #1096 was
+        // about, just on different hardware.
+        use super::GpuBackend;
+        let result = SystemSpecs::prefer_discrete_gpus(vec![
+            super::GpuInfo {
+                name: "Intel(R) Arc(TM) A370M Graphics".to_string(),
+                vram_gb: Some(4.0),
+                backend: GpuBackend::Vulkan,
+                count: 1,
+                unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            },
+            super::GpuInfo {
+                name: "Intel(R) Iris(R) Xe Graphics".to_string(),
+                vram_gb: Some(2.0),
+                backend: GpuBackend::Vulkan,
+                count: 1,
+                unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
+            },
+        ]);
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert!(
+            result[0].name.contains("A370M"),
+            "only the discrete Arc mobile part should survive: {result:?}"
+        );
+    }
+
+    #[test]
     fn test_prefer_discrete_gpus_filters_integrated() {
         use super::GpuBackend;
         let gpus = vec![
@@ -4296,6 +6948,9 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
                 backend: GpuBackend::Vulkan,
                 count: 1,
                 unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             },
             super::GpuInfo {
                 name: "NVIDIA GeForce RTX 4090".to_string(),
@@ -4303,6 +6958,9 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
                 backend: GpuBackend::Cuda,
                 count: 1,
                 unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             },
         ];
         let result = SystemSpecs::prefer_discrete_gpus(gpus);
@@ -4319,6 +6977,9 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
             backend: GpuBackend::Vulkan,
             count: 1,
             unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
         }];
         let result = SystemSpecs::prefer_discrete_gpus(gpus);
         assert_eq!(result.len(), 1);
@@ -4326,38 +6987,161 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
     }
 
     #[test]
-    fn test_parse_macos_metal_gpus_from_system_profiler_json() {
-        let json = br#"
-        {
-          "SPDisplaysDataType": [
-            {
-              "_name": "Intel HD Graphics 630",
-              "sppci_model": "Intel HD Graphics 630",
-              "spdisplays_mtlgpufamilysupport": "Metal 3",
-              "spdisplays_vram_shared": "1536 MB"
-            },
-            {
-              "_name": "AMD Radeon RX Baffin Prototype",
-              "sppci_model": "Radeon Pro 560",
-              "spdisplays_mtlgpufamilysupport": "Metal 3",
-              "spdisplays_vram": "4 GB"
-            },
-            {
-              "_name": "Display",
-              "sppci_model": "Display",
-              "spdisplays_vram": "0 MB"
-            },
-            {
-              "_name": "Apple M2",
-              "sppci_model": "Apple M2",
-              "spdisplays_mtlgpufamilysupport": "Metal 3",
-              "spdisplays_vram_shared": "16 GB"
-            }
-          ]
-        }
-        "#;
+    fn test_prefer_discrete_gpus_drops_bare_core_ultra_igpu() {
+        // A hybrid Windows laptop reporting the RTX 5070 Laptop GPU alongside
+        // the Core Ultra 9 275HX iGPU, which names no series ("Intel(R)
+        // Graphics"). Pooling both inflated vramGb and gpuCount in a `bench
+        // --share` submission (issue #1096).
+        use super::GpuBackend;
+        let gpu = |name: &str, vram_gb: f64, backend| super::GpuInfo {
+            name: name.to_string(),
+            vram_gb: Some(vram_gb),
+            backend,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        };
+        let gpus = vec![
+            gpu("Intel(R) Graphics", 2.0, GpuBackend::Vulkan),
+            gpu("NVIDIA GeForce RTX 5070 Laptop GPU", 7.96, GpuBackend::Cuda),
+        ];
+        let result = SystemSpecs::prefer_discrete_gpus(gpus);
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert!(
+            result[0].name.contains("RTX 5070"),
+            "only the dGPU should survive: {result:?}"
+        );
+    }
 
-        let gpus = SystemSpecs::parse_macos_metal_gpus_from_system_profiler_json(json);
+    #[test]
+    fn test_prefer_discrete_gpus_keeps_bare_intel_igpu_alone() {
+        // Same adapter on an iGPU-only machine: the filter must not empty the
+        // list, which is what the "no discrete GPU found" branch is for.
+        use super::GpuBackend;
+        let result = SystemSpecs::prefer_discrete_gpus(vec![super::GpuInfo {
+            name: "Intel(R) Graphics".to_string(),
+            vram_gb: Some(2.0),
+            backend: GpuBackend::Vulkan,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        }]);
+        assert_eq!(result.len(), 1);
+        assert!(result[0].name.contains("Intel(R) Graphics"));
+    }
+
+    #[test]
+    fn test_prefer_discrete_gpus_keeps_intel_arc_igpu_alone() {
+        // The lspci name for a Lunar Lake iGPU carries "Arc" with no product
+        // code, so the family name alone must not read as discrete.
+        use super::GpuBackend;
+        let result = SystemSpecs::prefer_discrete_gpus(vec![super::GpuInfo {
+            name: "Intel Arc Graphics 130V/140V".to_string(),
+            vram_gb: Some(1.5),
+            backend: GpuBackend::Vulkan,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        }]);
+        assert_eq!(result.len(), 1);
+        assert!(result[0].name.contains("Intel Arc Graphics"));
+    }
+
+    #[test]
+    fn test_apple_a18_pro_uses_unified_memory() {
+        let text = include_str!("../tests/fixtures/hardware/macos/apple-a18-pro.txt");
+        assert_eq!(
+            SystemSpecs::parse_apple_gpu_from_system_profiler(text, 8.0),
+            Some(8.0)
+        );
+    }
+
+    #[test]
+    fn test_apple_a18_pro_json_preserves_unified_memory() {
+        let json = include_bytes!("../tests/fixtures/hardware/macos/apple-a18-pro.json");
+        let legacy = String::from_utf8_lossy(json)
+            .replace("spdisplays_metal", "spdisplays_mtlgpufamilysupport")
+            .replace("spdisplays_supported", "Metal 3");
+        // Both Metal schemas identify the same unified device even when a
+        // separate text probe cannot run.
+        for data in [json.as_slice(), legacy.as_bytes()] {
+            let gpus = SystemSpecs::parse_macos_metal_gpus_from_system_profiler_json(data, 8.0);
+            assert_eq!(gpus.len(), 1);
+            assert_eq!(gpus[0].name, "Apple A18 Pro");
+            assert_eq!(gpus[0].backend, super::GpuBackend::Metal);
+            assert_eq!(gpus[0].vram_gb, Some(8.0));
+            assert!(gpus[0].unified_memory);
+        }
+    }
+
+    #[test]
+    fn test_apple_gpu_chipset_names() {
+        for name in [
+            "Apple M1",
+            "Apple M4 Pro",
+            "Apple M5 Max",
+            "Apple GPU",
+            "APPLE A18 PRO",
+        ] {
+            let text = format!("Chipset Model: {name}\n");
+            assert_eq!(
+                SystemSpecs::parse_apple_gpu_from_system_profiler(&text, 16.0),
+                Some(16.0),
+                "{name}"
+            );
+        }
+        for name in [
+            "Intel HD Graphics 630",
+            "AMD Radeon Pro 560",
+            "Apple Accelerator",
+            "Apple Monitor",
+        ] {
+            let text = format!("Chipset Model: {name}\n");
+            assert_eq!(
+                SystemSpecs::parse_apple_gpu_from_system_profiler(&text, 16.0),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn test_macos_metal_support_status_field() {
+        for (status, expected_count) in [
+            ("spdisplays_supported", 1),
+            ("spdisplays_unsupported", 0),
+            ("", 0),
+        ] {
+            let json = serde_json::json!({
+                "SPDisplaysDataType": [{
+                    "sppci_model": "Radeon Pro 560",
+                    "spdisplays_metal": status,
+                    "spdisplays_vram": "4 GB"
+                }]
+            });
+            let gpus = SystemSpecs::parse_macos_metal_gpus_from_system_profiler_json(
+                json.to_string().as_bytes(),
+                16.0,
+            );
+            assert_eq!(gpus.len(), expected_count, "{status}");
+            if let Some(gpu) = gpus.first() {
+                assert_eq!(gpu.backend, super::GpuBackend::Metal);
+                assert_eq!(gpu.vram_gb, Some(4.0));
+                assert!(!gpu.unified_memory);
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_macos_metal_gpus_from_system_profiler_json() {
+        let json = include_bytes!("../tests/fixtures/hardware/macos/intel-amd.json");
+
+        let gpus = SystemSpecs::parse_macos_metal_gpus_from_system_profiler_json(json, 16.0);
 
         assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].name, "Intel HD Graphics 630");
@@ -4368,6 +7152,42 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
         assert_eq!(gpus[1].backend, super::GpuBackend::Metal);
         assert_eq!(gpus[1].vram_gb, Some(4.0));
         assert!(!gpus[1].unified_memory);
+    }
+
+    #[test]
+    fn test_parse_macos_metal_gpu_edge_fixtures() {
+        let apple = include_bytes!("../tests/fixtures/hardware/macos/apple-silicon.json");
+        let gpus = SystemSpecs::parse_macos_metal_gpus_from_system_profiler_json(apple, 32.0);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M2");
+        assert!(gpus[0].unified_memory);
+        // Capacity comes from the detected system pool, not a reported
+        // shared-VRAM field that may describe only part of it.
+        assert_eq!(gpus[0].vram_gb, Some(32.0));
+
+        let missing_metal = include_bytes!("../tests/fixtures/hardware/macos/missing-metal.json");
+        assert!(
+            SystemSpecs::parse_macos_metal_gpus_from_system_profiler_json(missing_metal, 16.0)
+                .is_empty()
+        );
+
+        let missing_vram = include_bytes!("../tests/fixtures/hardware/macos/missing-vram.json");
+        let gpus =
+            SystemSpecs::parse_macos_metal_gpus_from_system_profiler_json(missing_vram, 16.0);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Radeon Pro 560");
+        assert_eq!(gpus[0].vram_gb, None);
+        assert_eq!(gpus[0].backend, super::GpuBackend::Metal);
+
+        for invalid in [
+            include_bytes!("../tests/fixtures/hardware/macos/invalid.json").as_slice(),
+            include_bytes!("../tests/fixtures/hardware/macos/missing-array.json").as_slice(),
+        ] {
+            assert!(
+                SystemSpecs::parse_macos_metal_gpus_from_system_profiler_json(invalid, 16.0)
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -4391,6 +7211,85 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
         // GGUF quants have no CC restriction
         assert_eq!(super::quant_min_compute_capability("Q4_K_M"), None);
         assert_eq!(super::quant_min_compute_capability("Q8_0"), None);
+        // FP4 formats: Marlin fallback floor, native needs Blackwell
+        assert_eq!(super::quant_min_compute_capability("NVFP4"), Some((7, 5)));
+        assert_eq!(super::quant_min_compute_capability("MXFP4"), Some((8, 0)));
+        assert_eq!(
+            super::quant_native_min_compute_capability("NVFP4"),
+            Some((10, 0))
+        );
+        assert_eq!(
+            super::quant_native_min_compute_capability("MXFP4"),
+            Some((10, 0))
+        );
+        // AWQ's only kernel path is already its native one
+        assert_eq!(super::quant_native_min_compute_capability("AWQ-4bit"), None);
+    }
+
+    #[test]
+    fn test_quant_kernel_support_nvfp4_by_generation() {
+        use super::QuantKernelSupport::*;
+        // Issue #1084: a 3080 Ti fits the weights but has no FP4 tensor cores.
+        assert_eq!(
+            super::quant_kernel_support("NVFP4", "NVIDIA GeForce RTX 3080 Ti"),
+            Fallback
+        );
+        assert_eq!(
+            super::quant_kernel_support("NVFP4", "NVIDIA H100 SXM"),
+            Fallback
+        );
+        assert_eq!(
+            super::quant_kernel_support("NVFP4", "NVIDIA GeForce RTX 5090"),
+            Native
+        );
+        // Turing runs Marlin FP4 but not Marlin MXFP4.
+        assert_eq!(super::quant_kernel_support("NVFP4", "Tesla T4"), Fallback);
+        assert_eq!(
+            super::quant_kernel_support("MXFP4", "Tesla T4"),
+            Unsupported
+        );
+        assert_eq!(
+            super::quant_kernel_support("NVFP4", "Tesla V100-PCIE-16GB"),
+            Unsupported
+        );
+        // AWQ has no separate native tier: meeting the floor is native.
+        assert_eq!(
+            super::quant_kernel_support("AWQ-4bit", "NVIDIA GeForce RTX 3090"),
+            Native
+        );
+        assert_eq!(
+            super::quant_kernel_support("AWQ-4bit", "Tesla V100-PCIE-16GB"),
+            Unsupported
+        );
+        // Unknown GPU or unrestricted format: nothing to say.
+        assert_eq!(
+            super::quant_kernel_support("NVFP4", "AMD Radeon RX 7900 XTX"),
+            Unknown
+        );
+        assert_eq!(
+            super::quant_kernel_support("Q4_K_M", "NVIDIA GeForce RTX 3090"),
+            Unknown
+        );
+    }
+
+    #[test]
+    fn test_effective_kernel_format_prefers_name_declared_fp4() {
+        // The #1084 repo: catalog says AWQ-4bit, name says NVFP4.
+        assert_eq!(
+            super::effective_kernel_format(
+                "AWQ-4bit",
+                "TelperionAI/Qwen3.8-27B-NVFP4-AWQ-AutoRound"
+            ),
+            "NVFP4"
+        );
+        assert_eq!(
+            super::effective_kernel_format("GPTQ-Int4", "amd/MiniMax-M2.1-MXFP4"),
+            "MXFP4"
+        );
+        assert_eq!(
+            super::effective_kernel_format("AWQ-4bit", "Qwen/Qwen2.5-7B-Instruct-AWQ"),
+            "AWQ-4bit"
+        );
     }
 
     #[test]
@@ -4414,9 +7313,13 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
                 backend: super::GpuBackend::Cuda,
                 count: 1,
                 unified_memory: false,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             }],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         };
 
         let overridden = specs.with_ram_override(128.0);
@@ -4425,6 +7328,52 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
         // Discrete GPU VRAM unchanged
         assert_eq!(overridden.gpu_vram_gb, Some(16.0));
         assert_eq!(overridden.total_gpu_vram_gb, Some(16.0));
+    }
+
+    /// A unified profile on a host with two discrete GPUs describes one
+    /// machine: its whole pool backs the GPU, and it must not be split across
+    /// the host's cards the way a cluster's pool is.
+    #[test]
+    fn test_unified_profile_on_multi_gpu_host_keeps_whole_pool() {
+        let card = |name: &str, vram: f64| super::GpuInfo {
+            name: name.to_string(),
+            vram_gb: Some(vram),
+            backend: super::GpuBackend::Cuda,
+            count: 1,
+            unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
+        };
+        let specs = SystemSpecs {
+            total_ram_gb: 64.0,
+            available_ram_gb: 48.0,
+            total_cpu_cores: 16,
+            cpu_name: "Test CPU".to_string(),
+            has_gpu: true,
+            gpu_vram_gb: Some(24.0),
+            total_gpu_vram_gb: Some(48.0),
+            gpu_available_gb: None,
+            gpu_name: Some("NVIDIA GeForce RTX 4090".to_string()),
+            gpu_count: 2,
+            unified_memory: false,
+            backend: super::GpuBackend::Cuda,
+            gpus: vec![
+                card("NVIDIA GeForce RTX 4090", 24.0),
+                card("NVIDIA GeForce RTX 3090", 24.0),
+            ],
+            cluster_mode: false,
+            cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
+        };
+
+        let profiled = specs.with_profile_capacity(128.0, true);
+        assert_eq!(profiled.gpu_vram_gb, Some(128.0));
+        assert_eq!(profiled.total_gpu_vram_gb, Some(128.0));
+
+        let halved = profiled.with_ram_percent(50.0);
+        assert_eq!(halved.gpu_vram_gb, Some(64.0));
+        assert_eq!(halved.total_gpu_vram_gb, Some(64.0));
     }
 
     #[test]
@@ -4448,9 +7397,13 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
                 backend: super::GpuBackend::Metal,
                 count: 1,
                 unified_memory: true,
+                free_vram_gb: None,
+                free_vram_per_card_gb: Vec::new(),
+                pcie_links: Vec::new(),
             }],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         };
 
         let overridden = specs.with_ram_override(96.0);
@@ -4479,6 +7432,7 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
             gpus: vec![],
             cluster_mode: false,
             cluster_node_count: 0,
+            cluster_node_gpu_counts: Vec::new(),
         };
 
         let overridden = specs.with_cpu_core_override(64);
@@ -4491,22 +7445,8 @@ GPU id = 1 (NVIDIA GeForce RTX 4090)
 
     #[test]
     fn test_parse_rocm_smi_two_different_gpus() {
-        // Exact output from the issue reporter's system
-        let vram_text = "\
-GPU[0]          : VRAM Total Memory (B): 8573157376
-GPU[0]          : VRAM Total Used Memory (B): 60448768
-GPU[1]          : VRAM Total Memory (B): 34208743424
-GPU[1]          : VRAM Total Used Memory (B): 33732509696";
-
-        let product_text = "\
-GPU[0]          : Card Series:          AMD Radeon RX 7600
-GPU[0]          : Card Model:           0x7480
-GPU[0]          : Card Vendor:          Advanced Micro Devices, Inc. [AMD/ATI]
-GPU[0]          : Card SKU:             D7451000
-GPU[1]          : Card Series:          AMD Radeon AI PRO R9700
-GPU[1]          : Card Model:           0x7551
-GPU[1]          : Card Vendor:          Advanced Micro Devices, Inc. [AMD/ATI]
-GPU[1]          : Card SKU:             1E4990U";
+        let vram_text = include_str!("../tests/fixtures/hardware/rocm/block-vram.txt");
+        let product_text = include_str!("../tests/fixtures/hardware/rocm/block-product.txt");
 
         let gpus = SystemSpecs::parse_rocm_smi_output(vram_text, Some(product_text));
 
@@ -4550,16 +7490,8 @@ GPU[1]          : Card Series:          AMD Radeon AI PRO R9700";
 
     #[test]
     fn test_parse_rocm_smi_igpu_filtered() {
-        // Simulate an APU iGPU (512 MB) alongside a discrete GPU
-        let vram_text = "\
-GPU[0]          : VRAM Total Memory (B): 536870912
-GPU[0]          : VRAM Total Used Memory (B): 100000
-GPU[1]          : VRAM Total Memory (B): 34208743424
-GPU[1]          : VRAM Total Used Memory (B): 200000";
-
-        let product_text = "\
-GPU[0]          : Card Series:          AMD Radeon Graphics
-GPU[1]          : Card Series:          AMD Radeon AI PRO R9700";
+        let vram_text = include_str!("../tests/fixtures/hardware/rocm/mixed-vram.txt");
+        let product_text = include_str!("../tests/fixtures/hardware/rocm/mixed-product.txt");
 
         let gpus = SystemSpecs::parse_rocm_smi_output(vram_text, Some(product_text));
 
@@ -4569,14 +7501,13 @@ GPU[1]          : Card Series:          AMD Radeon AI PRO R9700";
 
     #[test]
     fn test_parse_rocm_smi_no_product_text() {
-        let vram_text = "\
-GPU[0]          : VRAM Total Memory (B): 34208743424
-GPU[0]          : VRAM Total Used Memory (B): 200000";
+        let vram_text = include_str!("../tests/fixtures/hardware/rocm/block-vram.txt");
 
         let gpus = SystemSpecs::parse_rocm_smi_output(vram_text, None);
 
         assert_eq!(gpus.len(), 1);
         assert_eq!(gpus[0].name, "AMD GPU");
+        assert_eq!(gpus[0].count, 2);
         assert!(gpus[0].vram_gb.unwrap() > 31.0);
     }
 
@@ -4620,21 +7551,8 @@ GPU[0]          : GFX Version:            gfx1151";
     // collapsed to a single card.
     #[test]
     fn test_parse_rocm_smi_tabular_identical_gpus() {
-        let vram_text = "\
-====================== ROCm System Management Interface ======================
-================================ Memory Usage ================================
-Device  Node  VRAM Total Memory (B)   VRAM Total Used Memory (B)
-0       2     34342961152             16893952
-1       1     34342961152             33678336
-=============================================================================";
-
-        let product_text = "\
-====================== ROCm System Management Interface ======================
-================================ Product Info ================================
-Device  Card Series            Card Model  Card Vendor
-0       Instinct MI60 / MI50   0x66a1      Advanced Micro Devices, Inc. [AMD/ATI]
-1       Instinct MI60 / MI50   0x66a1      Advanced Micro Devices, Inc. [AMD/ATI]
-=============================================================================";
+        let vram_text = include_str!("../tests/fixtures/hardware/rocm/tabular-vram.txt");
+        let product_text = include_str!("../tests/fixtures/hardware/rocm/tabular-product.txt");
 
         let gpus = SystemSpecs::parse_rocm_smi_output(vram_text, Some(product_text));
 
@@ -4671,16 +7589,19 @@ Device  Card Series              Card Model
     // count (names fall back to "AMD GPU" but cards are not lost).
     #[test]
     fn test_parse_rocm_smi_tabular_vram_no_names() {
-        let vram_text = "\
-Device  Node  VRAM Total Memory (B)   VRAM Total Used Memory (B)
-0       2     34342961152             16893952
-1       1     34342961152             33678336";
+        let vram_text = include_str!("../tests/fixtures/hardware/rocm/tabular-vram.txt");
 
         let gpus = SystemSpecs::parse_rocm_smi_output(vram_text, None);
 
         assert_eq!(gpus.len(), 1);
         assert_eq!(gpus[0].count, 2);
         assert_eq!(gpus[0].name, "AMD GPU");
+    }
+
+    #[test]
+    fn test_parse_rocm_smi_malformed_fixture() {
+        let malformed = include_str!("../tests/fixtures/hardware/rocm/malformed.txt");
+        assert!(SystemSpecs::parse_rocm_smi_output(malformed, Some(malformed)).is_empty());
     }
 
     // Regression for issue #638 (keyz182): verbatim rocm-smi block output
@@ -4768,13 +7689,65 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         );
     }
 
+    #[test]
+    fn test_mixed_gpu_fixtures_deduplicate_and_sort_sources() {
+        let rocm_vram = include_str!("../tests/fixtures/hardware/mixed/rocm-vram.txt");
+        let rocm_product = include_str!("../tests/fixtures/hardware/mixed/rocm-product.txt");
+        let vulkan = include_str!("../tests/fixtures/hardware/mixed/vulkan-summary.txt");
+
+        let rocm = SystemSpecs::parse_rocm_smi_output(rocm_vram, Some(rocm_product));
+        let vulkan = SystemSpecs::parse_vulkan_gpus(vulkan);
+        let gpus = SystemSpecs::merge_gpu_sources(rocm, vulkan);
+
+        assert_eq!(
+            gpus.len(),
+            3,
+            "duplicate AMD reports were not merged: {gpus:?}"
+        );
+        assert_eq!(gpus[0].name, "AMD Radeon RX 7900 XTX");
+        assert_eq!(gpus[0].vram_gb, Some(24.0));
+        assert_eq!(gpus[0].count, 1);
+        assert_eq!(
+            gpus.iter()
+                .filter(|gpu| gpu.name.contains("7900 XTX"))
+                .count(),
+            1,
+            "the ROCm and Vulkan reports must merge once"
+        );
+        assert!(
+            gpus.iter()
+                .any(|gpu| gpu.name.contains("7800 XT") && gpu.count == 1),
+            "a distinct AMD GPU must remain present"
+        );
+        assert!(
+            gpus.iter()
+                .any(|gpu| gpu.name == "NVIDIA GeForce RTX 4070" && gpu.count == 1),
+            "a distinct NVIDIA GPU must remain present"
+        );
+    }
+
+    #[test]
+    fn test_invalid_gpu_fixture_does_not_remove_valid_source() {
+        let rocm_vram = include_str!("../tests/fixtures/hardware/mixed/rocm-vram.txt");
+        let rocm_product = include_str!("../tests/fixtures/hardware/mixed/rocm-product.txt");
+        let malformed = include_str!("../tests/fixtures/hardware/mixed/vulkan-malformed.txt");
+
+        let rocm = SystemSpecs::parse_rocm_smi_output(rocm_vram, Some(rocm_product));
+        let malformed = SystemSpecs::parse_vulkan_gpus(malformed);
+        let gpus = SystemSpecs::merge_gpu_sources(rocm, malformed);
+
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "AMD Radeon RX 7900 XTX");
+        assert_eq!(gpus[0].vram_gb, Some(24.0));
+    }
+
     // Real `lspci -nnD` line from a Lunar Lake laptop (Core Ultra 7 258V,
     // Arc 140V iGPU): must classify as integrated/unified with the RAM pool,
     // not a 0-VRAM discrete device (issue #609 family).
     #[test]
     fn test_parse_intel_igpu_from_lspci_lunar_lake() {
         let text = "0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Core Ultra 200V Series Processors Arc Graphics 130V/140V GPU [8086:64a0] (rev 04)";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 32.0, |_| None);
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 32.0, |_| None, |_| None);
         assert_eq!(gpus.len(), 1, "{gpus:?}");
         assert_eq!(gpus[0].name, "Intel Arc Graphics 130V/140V (integrated)");
         assert!(gpus[0].unified_memory);
@@ -4788,17 +7761,22 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     #[test]
     fn test_parse_intel_dgpu_from_lspci() {
         let a770 = "0000:03:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A770] [8086:56a0] (rev 08)";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(a770, 32.0, |_| None);
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(a770, 32.0, |_| None, |_| None);
         assert_eq!(gpus.len(), 1, "{gpus:?}");
         assert_eq!(gpus[0].name, "Intel Arc A770");
         assert!(!gpus[0].unified_memory);
         assert_eq!(gpus[0].vram_gb, None);
 
         let b70 = "0000:03:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(b70, 32.0, |addr| {
-            assert_eq!(addr, "0000:03:00.0");
-            Some(24.0)
-        });
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(
+            b70,
+            32.0,
+            |addr| {
+                assert_eq!(addr, "0000:03:00.0");
+                Some(24.0)
+            },
+            |_| None,
+        );
         assert_eq!(gpus.len(), 1, "{gpus:?}");
         assert_eq!(gpus[0].name, "Intel Arc Pro B70");
         assert!(!gpus[0].unified_memory);
@@ -4812,7 +7790,7 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
         let text = "\
 0000:03:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]
 0000:04:00.0 VGA compatible controller [0300]: Intel Corporation Battlemage G21 [Arc Pro B70] [8086:e211]";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 32.0, |_| Some(24.0));
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 32.0, |_| Some(24.0), |_| None);
         assert_eq!(gpus.len(), 2, "{gpus:?}");
         for gpu in &gpus {
             assert_eq!(gpu.name, "Intel Arc Pro B70");
@@ -4824,15 +7802,106 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     #[test]
     fn test_parse_intel_igpu_and_dgpu_together() {
         let text = "\
-0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Raptor Lake-S UHD Graphics [8086:a780] (rev 04)
+0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Alder Lake-P GT2 [Iris Xe Graphics] [8086:46a6] (rev 0c)
 0000:03:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A770] [8086:56a0] (rev 08)";
-        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 64.0, |_| Some(16.0));
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 64.0, |_| Some(16.0), |_| None);
         assert_eq!(gpus.len(), 2, "{gpus:?}");
         assert!(gpus[0].unified_memory && gpus[0].name.contains("(integrated)"));
         assert_eq!(gpus[0].vram_gb, Some(64.0), "iGPU shares the RAM pool");
         assert_eq!(gpus[1].name, "Intel Arc A770");
         assert!(!gpus[1].unified_memory);
         assert_eq!(gpus[1].vram_gb, Some(16.0));
+    }
+
+    // ── issue #964: legacy Intel iGPUs are not inference GPUs ────────
+
+    // Fixture from issue #964 (sean-abbott): a Coffee Lake UHD 630 at
+    // 00:02.0 on a CPU-only box was reported as a 46.88 GB unified-memory
+    // SYCL GPU — the whole RAM pool echoed back as VRAM — while every
+    // Ollama load ran at 100% CPU. It must not be a GPU at all.
+    #[test]
+    fn test_parse_intel_lspci_skips_legacy_uhd_igpu() {
+        let text = "0000:00:02.0 VGA compatible controller [0300]: Intel Corporation CoffeeLake-S GT2 [UHD Graphics 630] [8086:3e92]";
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(
+            text,
+            46.879_173_278_808_594,
+            |_| None,
+            |_| None,
+        );
+        assert!(gpus.is_empty(), "{gpus:?}");
+
+        for text in [
+            "00:02.0 VGA compatible controller [0300]: Intel Corporation Haswell-ULT Integrated Graphics Controller [8086:0a16] (rev 0b)",
+            "00:02.0 VGA compatible controller [0300]: Intel Corporation 2nd Generation Core Processor Family Integrated Graphics Controller [8086:0126]",
+            "00:02.0 VGA compatible controller [0300]: Intel Corporation 3rd Gen Core processor Graphics Controller [8086:0166]",
+            "00:02.0 VGA compatible controller [0300]: Intel Corporation Xeon E3-1200 v3/4th Gen Core Processor Integrated Graphics Controller [8086:0412]",
+        ] {
+            let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 7.63, |_| None, |_| None);
+            assert!(gpus.is_empty(), "{text}: {gpus:?}");
+        }
+
+        // Alongside a discrete card the legacy iGPU is dropped and the card
+        // is kept, as on Windows (#840).
+        let text = "\
+0000:00:02.0 VGA compatible controller [0300]: Intel Corporation Raptor Lake-S UHD Graphics [8086:a780] (rev 04)
+0000:03:00.0 VGA compatible controller [0300]: Intel Corporation DG2 [Arc A770] [8086:56a0] (rev 08)";
+        let gpus = SystemSpecs::parse_intel_gpus_from_lspci(text, 64.0, |_| Some(16.0), |_| None);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].name, "Intel Arc A770");
+    }
+
+    #[test]
+    fn test_legacy_intel_lspci_does_not_fall_back_to_sysfs() {
+        let root = std::env::temp_dir().join(format!(
+            "llmfit-test-legacy-intel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let device = root.join("card0/device");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("vendor"), "0x8086").unwrap();
+
+        let text = "00:02.0 VGA compatible controller [0300]: Intel Corporation Haswell-ULT Integrated Graphics Controller [8086:0a16] (rev 0b)";
+        let gpus = SystemSpecs::detect_intel_gpus_with_sources(7.63, Some(text), &root);
+        assert!(gpus.is_empty(), "{gpus:?}");
+
+        let fallback = SystemSpecs::detect_intel_gpus_with_sources(7.63, None, &root);
+        assert_eq!(fallback.len(), 1, "{fallback:?}");
+        assert_eq!(fallback[0].name, "Intel Graphics");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The Vulkan fallback runs after the lspci path and would otherwise
+    // re-add the same iGPU under its Mesa name.
+    #[test]
+    fn test_parse_vulkan_gpus_skips_legacy_intel_igpu() {
+        let text = "GPU0:\n\tdeviceName = Intel(R) UHD Graphics 630 (CFL GT2)\n";
+        assert!(SystemSpecs::parse_vulkan_gpus(text).is_empty());
+
+        let text = "GPU0:\n\tdeviceName = Intel(R) Arc(tm) Graphics (LNL)\n";
+        assert_eq!(SystemSpecs::parse_vulkan_gpus(text).len(), 1);
+    }
+
+    #[test]
+    fn test_is_legacy_intel_igpu_name() {
+        let legacy = SystemSpecs::is_legacy_intel_igpu_name;
+        assert!(legacy("Intel(R) HD Graphics 4000"));
+        assert!(legacy("Intel CoffeeLake-S GT2 [UHD Graphics 630]"));
+        assert!(legacy("Intel(R) UHD Graphics 770"));
+        assert!(legacy("Intel Haswell-ULT Integrated Graphics Controller"));
+        assert!(legacy(
+            "Intel 2nd Generation Core Processor Family Integrated Graphics Controller"
+        ));
+        assert!(legacy("Intel 3rd Gen Core processor Graphics Controller"));
+        assert!(legacy(
+            "Intel Xeon E3-1200 v3/4th Gen Core Processor Integrated Graphics Controller"
+        ));
+        // Capable integrated and discrete parts are untouched.
+        assert!(!legacy("Intel Alder Lake-P Integrated Graphics Controller"));
+        assert!(!legacy("Intel Alder Lake-P GT2 [Iris Xe Graphics]"));
+        assert!(!legacy("Intel Arc Graphics 130V/140V"));
+        assert!(!legacy("Intel Arc A770"));
+        assert!(!legacy("AMD Radeon Graphics"));
     }
 
     // xe driver sysfs layout: per-tile physical_vram_size_bytes under the PCI
@@ -4933,6 +8002,9 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
             backend: GpuBackend::Rocm,
             count: 1,
             unified_memory: false,
+            free_vram_gb: None,
+            free_vram_per_card_gb: Vec::new(),
+            pcie_links: Vec::new(),
         };
         let gpus = vec![
             mk("AMD Radeon Graphics", 32.0), // mislabeled MI50-class accelerator
@@ -4947,21 +8019,68 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
 
     // ── Windows VRAM: WMI 32-bit cap and registry override (#830) ─────
 
-    // Verbatim PowerShell output from issue #830 (dro-kid): a 32 GB Radeon
-    // AI PRO R9700. AdapterRAM saturates at the uint32 ceiling, so the
-    // reported 4293918720 bytes (~4 GB) is meaningless and the name table
-    // has to carry the card. It previously fell through to the generic
-    // "radeon" fallback and reported 8 GB.
+    // Anonymous PowerShell fixture covers direct WMI values, an integrated
+    // GPU, the 32-bit AdapterRAM cap, and malformed rows without executing WMI.
     #[test]
-    fn test_parse_windows_gpu_list_r9700_ignores_32bit_cap() {
-        let gpus = SystemSpecs::parse_windows_gpu_list("AMD Radeon AI PRO R9700|4293918720\n");
-        assert_eq!(gpus.len(), 1, "{gpus:?}");
-        assert_eq!(gpus[0].name, "AMD Radeon AI PRO R9700");
-        assert_eq!(gpus[0].vram_gb, Some(32.0), "regressed to the 8 GB guess");
-        assert!(!SystemSpecs::is_integrated_gpu(
-            &gpus[0].name,
-            gpus[0].vram_gb
+    fn test_parse_windows_gpu_fixture() {
+        let text = include_str!("../tests/fixtures/hardware/windows/win32-video-controller.txt");
+        let gpus = SystemSpecs::parse_windows_gpu_list(text);
+        let names = gpus.iter().map(|gpu| gpu.name.as_str()).collect::<Vec<_>>();
+
+        assert_eq!(
+            names,
+            vec![
+                "NVIDIA GeForce RTX 4070",
+                "AMD Radeon 780M Graphics",
+                "AMD Radeon AI PRO R9700",
+                "AMD Radeon PRO V710",
+            ],
+            "malformed rows must be ignored: {gpus:?}"
+        );
+
+        let rtx4070 = &gpus[0];
+        assert_eq!(rtx4070.backend, super::GpuBackend::Cuda);
+        assert_eq!(rtx4070.vram_gb, Some(12.0));
+
+        let integrated = &gpus[1];
+        assert_eq!(integrated.backend, super::GpuBackend::Vulkan);
+        assert_eq!(integrated.vram_gb, Some(2.0));
+        assert!(SystemSpecs::is_integrated_gpu(
+            &integrated.name,
+            integrated.vram_gb
         ));
+
+        let capped = &gpus[2];
+        assert_eq!(capped.backend, super::GpuBackend::Vulkan);
+        assert_eq!(capped.vram_gb, Some(32.0));
+        assert!(!SystemSpecs::is_integrated_gpu(
+            &capped.name,
+            capped.vram_gb
+        ));
+    }
+
+    // Regression for #840: Win32_VideoController reports its shared-memory
+    // aperture as AdapterRAM, but Intel HD Graphics predates the supported
+    // oneAPI integrated-GPU generations. It must not create a standalone SYCL
+    // memory pool and route model fits through GPU mode.
+    #[test]
+    fn test_parse_windows_gpu_list_skips_legacy_intel_hd_graphics() {
+        let legacy_only =
+            SystemSpecs::parse_windows_gpu_list("Intel(R) HD Graphics 4000|2158112768\n");
+        assert!(legacy_only.is_empty(), "{legacy_only:?}");
+
+        let gpus = SystemSpecs::parse_windows_gpu_list(
+            "Intel(R) HD Graphics 4000|2158112768\n\
+             NVIDIA GeForce RTX 4090|4293918720\n",
+        );
+
+        assert_eq!(
+            gpus.len(),
+            1,
+            "legacy Intel iGPU was treated as usable: {gpus:?}"
+        );
+        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(gpus[0].backend, super::GpuBackend::Cuda);
     }
 
     #[test]
@@ -4982,23 +8101,63 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     }
 
     #[test]
-    fn test_parse_windows_registry_vram() {
-        let text = "AMD Radeon AI PRO R9700|34359738368\n\
-                    NVIDIA GeForce RTX 4090|25769803776\n\
-                    \n\
-                    Broken Adapter|not-a-number\n\
-                    Zero Adapter|0\n\
-                    |1073741824\n";
+    fn test_parse_windows_registry_vram_fixture() {
+        let text = include_str!("../tests/fixtures/hardware/windows/registry-vram.txt");
         let entries = SystemSpecs::parse_windows_registry_vram(text);
-        assert_eq!(entries.len(), 2, "{entries:?}");
+
         assert_eq!(
-            entries[0],
-            ("AMD Radeon AI PRO R9700".to_string(), 34359738368)
+            entries,
+            vec![
+                ("AMD Radeon PRO V710".to_string(), 30064771072),
+                ("NVIDIA GeForce RTX 4070".to_string(), 12884901888),
+            ]
         );
+    }
+
+    // Issue #1180: one access-denied subkey under the display class makes
+    // PowerShell exit 1 even though stdout already holds every adapter's
+    // size. The values must still be used rather than discarded.
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn test_registry_vram_output_kept_on_nonzero_exit() {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1 << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1)
+        };
+        assert_eq!(status.code(), Some(1));
+
+        let output = std::process::Output {
+            status,
+            stdout: b"Intel(R) UHD Graphics 770|1073741824\r\n\
+                      Intel(R) Arc(TM) A770 Graphics|16106127360\r\n"
+                .to_vec(),
+            stderr: Vec::new(),
+        };
+        let entries = super::parse_windows_registry_vram_output(&output);
         assert_eq!(
-            entries[1],
-            ("NVIDIA GeForce RTX 4090".to_string(), 25769803776)
+            entries,
+            vec![
+                ("Intel(R) UHD Graphics 770".to_string(), 1073741824),
+                ("Intel(R) Arc(TM) A770 Graphics".to_string(), 16106127360),
+            ]
         );
+
+        let gpus = SystemSpecs::parse_windows_gpu_list(
+            "Intel(R) UHD Graphics 770|1073741824\n\
+             Intel(R) Arc(TM) A770 Graphics|4293918720\n",
+        );
+        let gpus = SystemSpecs::apply_registry_vram(gpus, &entries);
+        let arc = gpus
+            .iter()
+            .find(|g| g.name == "Intel(R) Arc(TM) A770 Graphics")
+            .expect("Arc A770 should be detected");
+        assert_eq!(arc.vram_gb, Some(15.0));
     }
 
     // The WDK documents HardwareInformation.MemorySize in megabytes while WMI
@@ -5030,15 +8189,25 @@ GPU[2]\t\t: GFX Version: \t\tgfx90c
     }
 
     // A card the name table does not know at all still gets the right size
-    // once the registry is readable — this is the general fix, the R9700
-    // table entry only covers hosts where the query fails.
+    // once the registry fixture is applied.
     #[test]
     fn test_registry_vram_rescues_unknown_card() {
-        let gpus = SystemSpecs::parse_windows_gpu_list("AMD Radeon PRO V710|4293918720\n");
-        assert_eq!(gpus[0].vram_gb, Some(8.0), "expected the generic guess");
-        let registry = vec![("AMD Radeon PRO V710".to_string(), 30064771072u64)];
+        let wmi = include_str!("../tests/fixtures/hardware/windows/win32-video-controller.txt");
+        let registry = include_str!("../tests/fixtures/hardware/windows/registry-vram.txt");
+        let gpus = SystemSpecs::parse_windows_gpu_list(wmi);
+        let before = gpus
+            .iter()
+            .find(|gpu| gpu.name == "AMD Radeon PRO V710")
+            .expect("fixture GPU should be parsed");
+        assert_eq!(before.vram_gb, Some(8.0), "expected the generic guess");
+
+        let registry = SystemSpecs::parse_windows_registry_vram(registry);
         let gpus = SystemSpecs::apply_registry_vram(gpus, &registry);
-        assert_eq!(gpus[0].vram_gb, Some(28.0));
+        let after = gpus
+            .iter()
+            .find(|gpu| gpu.name == "AMD Radeon PRO V710")
+            .expect("fixture GPU should remain present");
+        assert_eq!(after.vram_gb, Some(28.0));
     }
 
     // Drivers that expose the adapter under a slightly different description
